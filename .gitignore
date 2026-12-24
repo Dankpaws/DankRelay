@@ -1,0 +1,21 @@
+/probe
+/draw.ptx
+/generated/
+/terminal
+/encoder_test
+/sparse_test
+/dma-client
+/dma-server
+/mac/DankRelay.app/
+/mac/DankRelay Plasma.app/
+quic_lib/
+__pycache__/
+*.pyc
+*.o
+*.log
+*.tmp
+*.bak
+.DS_Store
+.env
+*.pem
+*.key

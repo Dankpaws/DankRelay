@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+# KWin's renderer settings must not change Vulkan support for games.
+unset KWIN_USE_OVERLAYS KWIN_DISABLE_VULKAN KWIN_DRM_NO_DIRECT_SCANOUT
+dbus-update-activation-environment DISPLAY XAUTHORITY WAYLAND_DISPLAY XDG_RUNTIME_DIR \
+    XDG_SESSION_TYPE XDG_CURRENT_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION \
+    HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+/usr/libexec/kactivitymanagerd &
+if ! grep -q '^ColorScheme=' "$XDG_CONFIG_HOME/kdeglobals"; then
+    plasma-apply-colorscheme BreezeDark || true
+fi
+if [[ ${DR_PLASMA_TEST:-0} == 1 ]]; then
+    /usr/bin/python3 "$(dirname "$0")/plasma-probe.py" &
+fi
+exec plasmashell --no-respawn
