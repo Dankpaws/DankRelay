@@ -7,8 +7,16 @@ final class GamepadBridge {
     var onLine: ((String) -> Void)?
     var onStatus: ((String?) -> Void)?
     private var active: GCController?
-    private var lastLine = ""
-    private var pendingLine: String?
+    private struct State {
+        let bits, lx, ly, rx, ry, lt, rt: Int
+    }
+
+    private var lastBits = 0
+    private var lastLx = 0, lastLy = 0, lastRx = 0, lastRy = 0
+    private var lastLt = 0, lastRt = 0
+    private var hasSent = false
+    private var pending: State?
+    private static let analogInterval = 0.004
     private var flushScheduled = false
     private var lastSent = 0.0
     private var observers = [NSObjectProtocol]()
@@ -37,16 +45,35 @@ final class GamepadBridge {
         observers.removeAll()
         active?.extendedGamepad?.valueChangedHandler = nil
         active = nil
-        pendingLine = nil
         reset()
     }
 
     func reset() {
-        let neutral = "J0 0 0 0 0 0 0"
-        if lastLine != neutral && !lastLine.isEmpty {
-            lastLine = neutral
-            onLine?(neutral)
+        pending = nil
+        guard hasSent else { return }
+        let neutral = State(bits: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0)
+        if !matchesLast(neutral) {
+            send(neutral)
         }
+    }
+
+    private func matchesLast(_ state: State) -> Bool {
+        hasSent && state.bits == lastBits && state.lx == lastLx && state.ly == lastLy &&
+            state.rx == lastRx && state.ry == lastRy && state.lt == lastLt && state.rt == lastRt
+    }
+
+    private func send(_ state: State) {
+        pending = nil
+        hasSent = true
+        lastBits = state.bits
+        lastLx = state.lx
+        lastLy = state.ly
+        lastRx = state.rx
+        lastRy = state.ry
+        lastLt = state.lt
+        lastRt = state.rt
+        onLine?(String(format: "J%x %d %d %d %d %d %d", lastBits, lastLx, lastLy,
+                       lastRx, lastRy, lastLt, lastRt))
     }
 
     private func attach(_ controller: GCController) {
@@ -93,33 +120,38 @@ final class GamepadBridge {
         let lt = trig(gp.leftTrigger.value)
         let rt = trig(gp.rightTrigger.value)
 
-        let line = String(format: "J%x %d %d %d %d %d %d", bits, lx, ly, rx, ry, lt, rt)
-        guard line != lastLine else { pendingLine = nil; return }
-        let now = ProcessInfo.processInfo.systemUptime
-        // Allow immediate button changes; coalesce pure analog updates to ~250 Hz
-        // without dropping the final state (e.g. return-to-neutral).
-        let buttonsChanged = line.split(separator: " ").first != lastLine.split(separator: " ").first
-        if !buttonsChanged && now - lastSent < 0.004 {
-            pendingLine = line
-            if !flushScheduled {
-                flushScheduled = true
-                let wait = max(0.001, 0.004 - (now - lastSent))
-                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-                    guard let self else { return }
-                    self.flushScheduled = false
-                    if let pending = self.pendingLine, pending != self.lastLine {
-                        self.pendingLine = nil
-                        self.lastSent = ProcessInfo.processInfo.systemUptime
-                        self.lastLine = pending
-                        self.onLine?(pending)
-                    }
-                }
-            }
+        let state = State(bits: bits, lx: lx, ly: ly, rx: rx, ry: ry, lt: lt, rt: rt)
+        guard !matchesLast(state) else {
+            pending = nil
             return
         }
-        pendingLine = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        let buttonsChanged = bits != lastBits
+        if hasSent && !buttonsChanged && now - lastSent < Self.analogInterval {
+            pending = state
+            scheduleFlush(now)
+            return
+        }
         lastSent = now
-        lastLine = line
-        onLine?(line)
+        send(state)
+    }
+
+    private func scheduleFlush(_ now: Double) {
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        let wait = max(0.001, Self.analogInterval - (now - lastSent))
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self else { return }
+            self.flushScheduled = false
+            guard let state = self.pending else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            // An immediate button update may have moved the deadline.
+            if now - self.lastSent < Self.analogInterval {
+                self.scheduleFlush(now)
+                return
+            }
+            self.lastSent = now
+            self.send(state)
+        }
     }
 }
