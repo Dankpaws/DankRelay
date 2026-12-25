@@ -1,11 +1,36 @@
+import Accelerate
 import AVFoundation
 import QuartzCore
 
-// All scheduling is on the stream reader. Only presentation feedback and the
-// mute flag cross threads. The bridge uses one monotonic clock for both tracks.
+// Only the reader writes a checked-out buffer. A completion can run during
+// player.stop(), so it returns just the slot and never touches DesktopAudio.
+private final class AudioBufferPool: @unchecked Sendable {
+    let buffers:[AVAudioPCMBuffer]
+    private let lock=NSLock()
+    private var available:[Int]
+
+    init(format:AVAudioFormat) {
+        buffers=(0..<16).compactMap { _ in
+            AVAudioPCMBuffer(pcmFormat:format,frameCapacity:480)
+        }
+        available=Array(buffers.indices)
+    }
+    func take() -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        return available.popLast()
+    }
+    func recycle(_ slot:Int) {
+        lock.lock(); defer { lock.unlock() }
+        available.append(slot)
+    }
+}
+
+// All scheduling is on the stream reader. The bridge uses one monotonic clock for both tracks.
 final class DesktopAudio {
     private let engine=AVAudioEngine(), player=AVAudioPlayerNode()
-    private let format=AVAudioFormat(standardFormatWithSampleRate:48000,channels:2)!
+    private let format:AVAudioFormat
+    private let pool:AudioBufferPool
+    private let silence:AVAudioPCMBuffer?
     private var opusFormat:AVAudioFormat?
     private var opusDecoder:AVAudioConverter?
     private var opusPacket:AVAudioCompressedBuffer?
@@ -27,6 +52,14 @@ final class DesktopAudio {
     private(set) var steadyDrops=0
     var onError:(()->Void)?
     init() {
+        let format=AVAudioFormat(standardFormatWithSampleRate:48000,channels:2)!
+        self.format=format
+        pool=AudioBufferPool(format:format)
+        silence=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:480)
+        if let silence {
+            silence.frameLength=480
+            for c in 0..<2 { silence.floatChannelData![c].update(repeating:0,count:480) }
+        }
         engine.attach(player)
         if #available(macOS 27.0,*) {
             do { try engine.connectNode(player,to:engine.mainMixerNode,format:format) }
@@ -57,6 +90,9 @@ final class DesktopAudio {
     }
     func stop() {
         audioLock.lock(); defer { audioLock.unlock() }
+        stopLocked()
+    }
+    private func stopLocked() {
         player.stop()
         engine.stop()
         opusDecoder=nil
@@ -91,18 +127,43 @@ final class DesktopAudio {
         }
         return status != .error && sent
     }
+    private func convertPCM(_ data:Data, into block:AVAudioPCMBuffer) {
+        block.frameLength=480
+        let out=block.floatChannelData!
+        func convert(_ samples:UnsafePointer<Int16>) {
+            var scale:Float=1.0/32768
+            for c in 0..<2 {
+                vDSP_vflt16(samples+c,2,out[c],1,480)
+                vDSP_vsmul(out[c],1,&scale,out[c],1,480)
+            }
+        }
+        // Both macOS architectures are little-endian. Data slices can start
+        // on an odd byte, so only reinterpret naturally aligned samples.
+        data.withUnsafeBytes { (bytes:UnsafeRawBufferPointer) in
+            let pcm=UnsafeRawBufferPointer(rebasing:bytes[..<1920])
+            if Int(bitPattern:pcm.baseAddress!) % MemoryLayout<Int16>.alignment == 0 {
+                pcm.withMemoryRebound(to:Int16.self) { convert($0.baseAddress!) }
+            } else {
+                withUnsafeTemporaryAllocation(of:Int16.self,capacity:960) { scratch in
+                    UnsafeMutableRawBufferPointer(scratch).copyMemory(from:pcm)
+                    convert(scratch.baseAddress!)
+                }
+            }
+        }
+    }
     func receive(_ host:Double,_ data:Data,opus:Bool=false) {
         audioLock.lock(); defer { audioLock.unlock() }
         guard !disabled else { return }
-        let now=CACurrentMediaTime()
-        if first==0 { first=now }
         lock.lock()
         let video=presentation, silent=muted
         lock.unlock()
         if silent {
-            if engine.isRunning { stop() }
+            if engine.isRunning { stopLocked() }
             return
         }
+        guard opus || data.isEmpty || data.count>=1920 else { return }
+        let now=CACurrentMediaTime()
+        if first==0 { first=now }
         floorOffset=min(floorOffset+0.000002,now-host)
         let delay=min(0.045,max(0.022,(video ?? (floorOffset+0.025))-floorOffset))
         let desired=host+floorOffset+delay
@@ -112,44 +173,56 @@ final class DesktopAudio {
             if now-first>1 { steadyDrops+=1 }
             return
         }
-        if !engine.isRunning {
+        let starting = !engine.isRunning
+        if starting {
             do { try engine.start() }
             catch { disabled=true; onError?(); return }
         }
-        guard let block=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:480),
-              let out=block.floatChannelData else { return }
+        let slot:Int?
+        let block:AVAudioPCMBuffer
         if data.isEmpty {
-            block.frameLength=480
-            for c in 0..<2 { out[c].update(repeating:0,count:480) }
-        } else if opus {
-            guard decodeOpus(data,into:block) else {
-                disabled=true; onError?(); return
-            }
-            guard block.frameLength>0 else { return }
+            guard let silence else { return }
+            slot=nil
+            block=silence
         } else {
-            block.frameLength=480
-            data.withUnsafeBytes { bytes in
-                for i in 0..<480 {
-                    for c in 0..<2 {
-                        let value=bytes.loadUnaligned(fromByteOffset:4*i+2*c,as:Int16.self)
-                        out[c][i]=Float(Int16(littleEndian:value))/32768
-                    }
-                }
+            slot=pool.take()
+            if let slot { block=pool.buffers[slot] }
+            else {
+                // Overflow buffers are owned by the player and never grow the pool.
+                guard let extra=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:480) else { return }
+                block=extra
             }
+            if opus {
+                let decoded=decodeOpus(data,into:block)
+                guard decoded && block.frameLength>0 else {
+                    if let slot { pool.recycle(slot) }
+                    if !decoded { disabled=true; onError?() }
+                    return
+                }
+            } else { convertPCM(data,into:block) }
         }
-        let current=CACurrentMediaTime()
-        if next<current-0.004 || desired-next>0.045 {
+        // Engine startup and decoding can consume a significant part of the lead time.
+        let current=starting || (opus && !data.isEmpty) ? CACurrentMediaTime() : now
+        let restart=next<current-0.004 || desired-next>0.045
+        if restart {
             player.stop()
             next=max(current+0.020,desired)
-            player.scheduleBuffer(block)
+        }
+        let duration=Double(block.frameLength)/48000.0
+        if let slot {
+            player.scheduleBuffer(block,completionCallbackType:.dataConsumed) { [pool] _ in
+                pool.recycle(slot)
+            }
+        } else { player.scheduleBuffer(block) }
+        if restart {
             let start=AVAudioTime(hostTime:AVAudioTime.hostTime(forSeconds:next))
             if #available(macOS 27.0,*) {
                 do { try player.playAudio(at:start) }
                 catch { disabled=true; onError?(); return }
             } else { player.play(at:start) }
             starts+=1
-        } else { player.scheduleBuffer(block) }
-        next+=Double(block.frameLength)/48000.0
+        }
+        next+=duration
         packets+=1
     }
 }
