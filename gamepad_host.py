@@ -72,6 +72,21 @@ AXES = (
 )
 
 
+_EVENT = struct.Struct("<qqHHi")
+_AXIS_CODES = tuple(axis[0] for axis in AXES)
+_UNSET_AXES = (None,) * len(AXES)
+
+
+def _stick(value):
+    value = int(value)
+    return -32767 if value < -32767 else 32767 if value > 32767 else value
+
+
+def _trigger(value):
+    value = int(value)
+    return 0 if value < 0 else 255 if value > 255 else value
+
+
 def parse_line(line):
     """Parse 'J<hex_buttons> <lx> <ly> <rx> <ry> <lt> <rt>' into validated tuple."""
     parts = line[1:].split()
@@ -79,9 +94,9 @@ def parse_line(line):
         return None
     try:
         buttons = int(parts[0], 16) & 0x7FFF
-        lx, ly, rx, ry = (max(-32767, min(32767, int(v))) for v in parts[1:5])
-        lt, rt = (max(0, min(255, int(v))) for v in parts[5:7])
-        return buttons, lx, ly, rx, ry, lt, rt
+        return (buttons, _stick(parts[1]), _stick(parts[2]),
+                _stick(parts[3]), _stick(parts[4]),
+                _trigger(parts[5]), _trigger(parts[6]))
     except ValueError:
         return None
 
@@ -91,6 +106,9 @@ class VirtualGamepad:
         self.fd = None
         self.unavailable = False
         self._last_buttons = 0
+        self._last_axes = _UNSET_AXES
+        capacity = len(BUTTON_BITS) + len(AXES) + 1  # Include SYN_REPORT.
+        self._buffer = memoryview(bytearray(capacity * _EVENT.size))
 
     def _open(self):
         if self.fd is not None:
@@ -122,45 +140,44 @@ class VirtualGamepad:
             self.unavailable = True
             return False
 
-    def _emit(self, events):
-        if self.fd is None:
-            return False
-        buf = bytearray()
-        for etype, code, val in events:
-            buf.extend(struct.pack("<qqHHi", 0, 0, etype, code, val))
-        buf.extend(struct.pack("<qqHHi", 0, 0, EV_SYN, SYN_REPORT, 0))
+    def _emit(self, buttons, axes):
+        buf = self._buffer
+        offset = 0
+        changed = buttons ^ self._last_buttons
+        if changed:
+            for bit, code in BUTTON_BITS:
+                if changed & (1 << bit):
+                    _EVENT.pack_into(buf, offset, 0, 0, EV_KEY, code, (buttons >> bit) & 1)
+                    offset += _EVENT.size
+        for i, code in enumerate(_AXIS_CODES):
+            if axes[i] != self._last_axes[i]:
+                _EVENT.pack_into(buf, offset, 0, 0, EV_ABS, code, axes[i])
+                offset += _EVENT.size
+        if not offset:
+            return
+        _EVENT.pack_into(buf, offset, 0, 0, EV_SYN, SYN_REPORT, 0)
+        offset += _EVENT.size
         try:
-            os.write(self.fd, buf)
-            return True
+            if os.write(self.fd, buf[:offset]) == offset:
+                self._last_buttons = buttons
+                self._last_axes = axes
         except OSError:
-            return False
+            pass
 
     def handle(self, line):
         parsed = parse_line(line)
         if not parsed or not self._open():
             return
         buttons, lx, ly, rx, ry, lt, rt = parsed
-        events = []
-        changed = buttons ^ self._last_buttons
-        for bit, code in BUTTON_BITS:
-            if changed & (1 << bit):
-                events.append((EV_KEY, code, 1 if (buttons & (1 << bit)) else 0))
-        hat_x = (1 if (buttons & (1 << 14)) else 0) - (1 if (buttons & (1 << 13)) else 0)
-        hat_y = (1 if (buttons & (1 << 12)) else 0) - (1 if (buttons & (1 << 11)) else 0)
-        events.extend((
-            (EV_ABS, ABS_X, lx),
-            (EV_ABS, ABS_Y, ly),
-            (EV_ABS, ABS_RX, rx),
-            (EV_ABS, ABS_RY, ry),
-            (EV_ABS, ABS_Z, lt),
-            (EV_ABS, ABS_RZ, rt),
-            (EV_ABS, ABS_HAT0X, hat_x),
-            (EV_ABS, ABS_HAT0Y, hat_y),
-        ))
-        if self._emit(events):
-            self._last_buttons = buttons
+        hat_x = ((buttons >> 14) & 1) - ((buttons >> 13) & 1)
+        hat_y = ((buttons >> 12) & 1) - ((buttons >> 11) & 1)
+        axes = (lx, ly, rx, ry, lt, rt, hat_x, hat_y)
+        if buttons != self._last_buttons or axes != self._last_axes:
+            self._emit(buttons, axes)
 
     def close(self):
+        self._last_buttons = 0
+        self._last_axes = _UNSET_AXES
         if self.fd is not None:
             try:
                 fcntl.ioctl(self.fd, UI_DEV_DESTROY)
