@@ -8,20 +8,28 @@ import Security
 // video uni) so packet loss on video never head-of-line blocks audio or input.
 final class QuicSession {
     private let queue = DispatchQueue(label: "dankrelay.quic")
-    private let videoQueue = DispatchQueue(label: "dankrelay.quic.video")
     private let audioQueue = DispatchQueue(label: "dankrelay.quic.audio")
     private let group: NWConnectionGroup
     private var ctrl: NWConnection?
-    private let videoPipe = Pipe()
-    private let lock = NSLock()
+    // One outstanding video receive. Pause it at 16 chunks (at most 4 MiB)
+    // without ever blocking the network queue on the decoder.
+    private let lock = NSCondition()
+    private var chunks = [Data?](repeating: nil, count: 16)
+    private var head = 0, queued = 0, consumed = 0
+    private var pausedVideo: NWConnection?
+    private var hasVideo = false // Accessed only on queue.
     private var closed = false
     private var _detached = false
+
+    private var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
 
     var detached: Bool {
         lock.lock(); defer { lock.unlock() }
         return _detached
     }
-    var videoHandle: FileHandle { videoPipe.fileHandleForReading }
     var onAudio: ((Double, Data, Bool) -> Void)?
     var onAudioOff: (() -> Void)?
     var onClipboard: ((String) -> Void)?
@@ -183,8 +191,10 @@ final class QuicSession {
                     let kind = String(decoding: buf[..<nl], as: UTF8.self)
                     buf.removeSubrange(...nl)
                     if kind == "video" {
+                        guard !self.hasVideo else { conn.cancel(); return }
+                        self.hasVideo = true
                         onVideo()
-                        self.pumpVideo(conn, initial: buf)
+                        self.acceptVideo(conn, buf, finished: isComplete)
                     } else if kind == "audio" {
                         self.audioQueue.async { self.pumpAudio(conn, initial: buf) }
                     }
@@ -197,42 +207,56 @@ final class QuicSession {
         step()
     }
 
-    private func pumpVideo(_ conn: NWConnection, initial: Data) {
-        let writer = videoPipe.fileHandleForWriting
-        func writeAsync(_ data: Data, completion: @escaping (Bool) -> Void) {
-            if data.isEmpty { completion(true); return }
-            videoQueue.async { [weak self] in
-                guard let self else { completion(false); return }
-                self.lock.lock()
-                let isClosed = self.closed
-                self.lock.unlock()
-                if isClosed { completion(false); return }
-                do { try writer.write(contentsOf: data); completion(true) }
-                catch { completion(false) }
+    private func acceptVideo(_ conn: NWConnection, _ data: Data?, finished: Bool) {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        if let data, !data.isEmpty {
+            chunks[(head + queued) % chunks.count] = data
+            queued += 1
+            lock.signal()
+        }
+        let full = queued == chunks.count
+        if full && !finished { pausedVideo = conn }
+        lock.unlock()
+        if finished { close() }
+        else if !full { pumpVideo(conn) }
+    }
+
+    private func pumpVideo(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] data, _, done, err in
+            self?.acceptVideo(conn, data, finished: done || err != nil)
+        }
+    }
+
+    // Single Canvas reader. Drain queued data even if FIN arrived with the last chunk.
+    func readVideo(_ dst: UnsafeMutableRawBufferPointer) -> Int {
+        lock.lock()
+        while queued == 0 && !closed { lock.wait() }
+        guard queued > 0 else { lock.unlock(); return 0 }
+        let data = chunks[head]!
+        let start = consumed
+        let count = min(dst.count, data.count - start)
+        consumed += count
+        var resume: NWConnection?
+        if consumed == data.count {
+            chunks[head] = nil
+            head = (head + 1) % chunks.count
+            queued -= 1
+            consumed = 0
+            resume = pausedVideo
+            pausedVideo = nil
+        }
+        lock.unlock()
+        if let resume {
+            queue.async { [weak self] in
+                guard let self, !self.isClosed else { return }
+                self.pumpVideo(resume)
             }
         }
-        func step() {
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, err in
-                guard let self else { return }
-                if let data, !data.isEmpty {
-                    writeAsync(data) { ok in
-                        if !ok { self.close(); return }
-                        if err != nil || isComplete { self.close(); return }
-                        self.queue.async { step() }
-                    }
-                    return
-                }
-                if err != nil || isComplete {
-                    self.close()
-                    return
-                }
-                step()
-            }
+        data.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            dst.baseAddress!.copyMemory(from: src.baseAddress!.advanced(by: start), byteCount: count)
         }
-        writeAsync(initial) { ok in
-            if !ok { self.close(); return }
-            self.queue.async { step() }
-        }
+        return count
     }
 
     private func pumpAudio(_ conn: NWConnection, initial: Data) {
@@ -277,7 +301,7 @@ final class QuicSession {
 
     func sendControl(_ data: Data) {
         queue.async { [weak self] in
-            guard let self, !self.closed, let ctrl = self.ctrl else { return }
+            guard let self, !self.isClosed, let ctrl = self.ctrl else { return }
             ctrl.send(content: data, completion: .idempotent)
         }
     }
@@ -286,8 +310,9 @@ final class QuicSession {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
+        pausedVideo = nil
+        lock.broadcast()
         lock.unlock()
-        try? videoPipe.fileHandleForWriting.close()
         group.cancel()
     }
 }
