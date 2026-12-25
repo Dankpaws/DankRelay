@@ -6,6 +6,8 @@
 #include <linux/input-event-codes.h>
 #include <unistd.h>
 #include <math.h>
+#include <ctype.h>
+#include <limits.h>
 #define SHM_ONLY
 #include "gpu.h"
 
@@ -25,40 +27,82 @@ extern void switch_codec(int);
 extern void resize_output(int,int);
 extern void settle_hold(void);
 
+static struct wlr_pointer_constraint_v1 *locked;
+static struct wl_listener lock_destroy;
+
+static void lock_destroyed(struct wl_listener *listener,void *data);
+static void track_lock(struct wlr_pointer_constraint_v1 *p) {
+    if(locked) wl_list_remove(&lock_destroy.link);
+    locked=p && p->type==WLR_POINTER_CONSTRAINT_V1_LOCKED?p:NULL;
+    if(locked) {
+        lock_destroy.notify=lock_destroyed;
+        wl_signal_add(&locked->events.destroy,&lock_destroy);
+    }
+}
+static void lock_destroyed(struct wl_listener *listener,void *data) {
+    track_lock(NULL);
+}
 int input_locked(void) {
-    if(!focus) return 0;
-    struct wlr_pointer_constraint_v1 *p=
-        wlr_pointer_constraints_v1_constraint_for_surface(constraints,focus,seat);
-    return p && p->type==WLR_POINTER_CONSTRAINT_V1_LOCKED;
+    return locked!=NULL;
 }
 
-static void key(int code,int pressed) {
+static void key(int code,int pressed,uint32_t ms) {
     if(code<1 || code>=256 || down[code]==pressed) return;
     down[code]=pressed;
-    struct wlr_keyboard_key_event e={.time_msec=(uint32_t)(uint64_t)now(),.keycode=code,
+    struct wlr_keyboard_key_event e={.time_msec=ms,.keycode=code,
         .update_state=true,.state=pressed?WL_KEYBOARD_KEY_STATE_PRESSED:WL_KEYBOARD_KEY_STATE_RELEASED};
     wlr_keyboard_notify_key(&kb,&e);
     wlr_seat_keyboard_notify_key(seat,e.time_msec,code,e.state);
     wlr_seat_keyboard_notify_modifiers(seat,&kb.modifiers);
 }
-static void button(int n,int pressed) {
+static void button(int n,int pressed,uint32_t ms) {
     if(n<0 || n>=5 || buttons[n]==pressed) return;
     buttons[n]=pressed;
-    wlr_seat_pointer_notify_button(seat,(uint32_t)(uint64_t)now(),BTN_LEFT+n,
+    wlr_seat_pointer_notify_button(seat,ms,BTN_LEFT+n,
         pressed?WL_POINTER_BUTTON_STATE_PRESSED:WL_POINTER_BUTTON_STATE_RELEASED);
     wlr_seat_pointer_notify_frame(seat);
 }
-static void release_all(void) {
-    for(int i=1;i<256;i++) key(i,0);
-    for(int i=0;i<5;i++) button(i,0);
+static void release_all(uint32_t ms) {
+    for(int i=1;i<256;i++) key(i,0,ms);
+    for(int i=0;i<5;i++) button(i,0,ms);
 }
 static void constraint(struct wl_listener *l,void *data) {
     struct wlr_pointer_constraint_v1 *p=data;
-    if(p->surface==focus) wlr_pointer_constraint_v1_send_activated(p);
+    if(p->surface==focus && p->seat==seat) {
+        track_lock(p);
+        wlr_pointer_constraint_v1_send_activated(p);
+    }
 }
-static void event(const char *s) {
+
+struct batch {
+    uint64_t us;
+    char motion;
+    double dx,dy;
+};
+static void flush_motion(struct batch *batch) {
+    if(!batch->motion) return;
+    double dx=batch->dx,dy=batch->dy;
+    wlr_relative_pointer_manager_v1_send_relative_motion(relative,seat,batch->us,dx,dy,dx,dy);
+    if(!input_locked()) wlr_seat_pointer_notify_motion(seat,batch->us/1000,x,y);
+    wlr_seat_pointer_notify_frame(seat);
+    batch->motion=0;
+    batch->dx=batch->dy=0;
+}
+static int parse_pair(const char *s,double *a,double *b) {
+    char *end;
+    *a=strtod(s,&end);
+    if(end==s || !isfinite(*a) || !isspace((unsigned char)*end)) return 0;
+    s=end;
+    *b=strtod(s,&end);
+    if(end==s || !isfinite(*b)) return 0;
+    while(isspace((unsigned char)*end)) end++;
+    return !*end;
+}
+static void event(const char *s,struct batch *batch) {
+    if(batch->motion && batch->motion!=*s) flush_motion(batch);
+    uint32_t ms=batch->us/1000;
     if(*s=='U' || *s=='D' || *s=='S') {
-        release_all();
+        release_all(ms);
         if(*s=='D') set_bitrate(60000000);  // The next viewer starts fresh.
         if(*s!='U') set_stream(*s=='S');
         return;
@@ -68,25 +112,31 @@ static void event(const char *s) {
     if(*s=='Q') { set_bitrate(strtoul(s+1,NULL,10)); return; }
     if(*s=='V' && (s[1]=='0' || s[1]=='1') && !s[2]) { switch_codec(s[1]=='1'); return; }
     double a,b;
-    if(*s=='G' && sscanf(s+1,"%lf %lf",&a,&b)==2 && isfinite(a) && isfinite(b)) {
-        resize_output((int)a,(int)b);
+    if(!parse_pair(s+1,&a,&b)) {
+        flush_motion(batch);
         return;
     }
-    if(!focus || sscanf(s+1,"%lf %lf",&a,&b)!=2 || !isfinite(a) || !isfinite(b) ||
-       fabs(a)>65535 || fabs(b)>65535) return;
-    uint64_t us=(uint64_t)(now()*1000);
-    uint32_t ms=us/1000;
+    if(*s=='G') {
+        if(a>=INT_MIN && a<=INT_MAX && b>=INT_MIN && b<=INT_MAX)
+            resize_output((int)a,(int)b);
+        return;
+    }
+    if(!focus || fabs(a)>65535 || fabs(b)>65535) {
+        flush_motion(batch);
+        return;
+    }
     switch(*s) {
-    case 'K': key(a,b!=0); break;
-    case 'B': button(a,b!=0); break;
+    case 'K': key(a,b!=0,ms); break;
+    case 'B': button(a,b!=0,ms); break;
     case 'A': case 'R': {
         double dx=*s=='A'?a-x:a, dy=*s=='A'?b-y:b;
-        wlr_relative_pointer_manager_v1_send_relative_motion(relative,seat,us,dx,dy,dx,dy);
+        batch->motion=*s;
+        batch->dx+=dx;
+        batch->dy+=dy;
+        // Clamp each step so reversing at an edge preserves the cursor position.
         if(!input_locked()) {
             x=fmin(CUR_W-1,fmax(0,x+dx)); y=fmin(CUR_H-1,fmax(0,y+dy));
-            wlr_seat_pointer_notify_motion(seat,ms,x,y);
         }
-        wlr_seat_pointer_notify_frame(seat);
         break;
     }
     case 'W':
@@ -108,15 +158,17 @@ static int receive(int fd,uint32_t mask,void *data) {
     static size_t used;
     char buf[4096];
     ssize_t n=read(fd,buf,sizeof buf);
-    if(n<=0) { release_all(); wl_display_terminate(data); return 0; }
+    if(n<=0) { release_all((uint32_t)(uint64_t)now()); wl_display_terminate(data); return 0; }
+    struct batch batch={.us=(uint64_t)(now()*1000)};
     for(ssize_t i=0;i<n;i++) {
         if(buf[i]=='\n') {
             line[used]=0;
-            if(used) event(line);
+            if(used) event(line,&batch);
             used=0;
         } else if(used<sizeof line-1) line[used++]=buf[i];
         else exit(1);
     }
+    flush_motion(&batch);
     return 0;
 }
 void input_init(struct wl_display *d,struct wlr_seat *s) {
@@ -140,11 +192,14 @@ void input_init(struct wl_display *d,struct wlr_seat *s) {
 }
 void input_focus(struct wlr_surface *s) {
     focus=s;
+    track_lock(wlr_pointer_constraints_v1_constraint_for_surface(constraints,s,seat));
     wlr_seat_keyboard_notify_enter(seat,s,kb.keycodes,kb.num_keycodes,&kb.modifiers);
     wlr_seat_pointer_notify_enter(seat,s,x,y);
     wlr_seat_pointer_notify_frame(seat);
 }
 void input_finish(void) {
+    track_lock(NULL);
+    focus=NULL;
     wl_event_source_remove(source);
     wl_list_remove(&new_constraint.link);
     wlr_seat_set_keyboard(seat,NULL);
