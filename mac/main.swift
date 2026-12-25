@@ -375,22 +375,29 @@ struct FrameUpdate {
     }
 }
 
-// One pending slot and at most one unpresented drawable in CoreAnimation's FIFO
-// so triple-buffered VSync cannot accumulate 33-50 ms of swapchain latency.
+// One pending slot and at most two unpresented drawables in CoreAnimation's FIFO:
+// 1 misses WindowServer's composition deadline (30 Hz), while 3 lets bursts pile
+// up to 55-60 ms of swapchain latency.
 final class FramePresenter {
     private let lock=NSLock()
     private var pending:FrameUpdate?
     private var scheduled=false
-    private var inFlightToken:UInt64=0
-    private var inFlightSince=0.0
+    private var inFlight=[UInt64:Double]()
     private var nextToken:UInt64=0
     private var cancelled=false
+    private let maxInFlight=2
     private let draw:(FrameUpdate)->Void
 
     init(draw:@escaping (FrameUpdate)->Void) { self.draw=draw }
 
+    private func pruneStaleLocked(_ now:Double) {
+        if !inFlight.isEmpty {
+            inFlight=inFlight.filter { now - $0.value <= 0.1 }
+        }
+    }
+
     private func scheduleLocked() {
-        guard !cancelled, !scheduled, inFlightToken == 0, pending != nil else { return }
+        guard !cancelled, !scheduled, inFlight.count < maxInFlight, pending != nil else { return }
         scheduled=true
         DispatchQueue.main.async { [weak self] in self?.drain() }
     }
@@ -406,9 +413,7 @@ final class FramePresenter {
             latest.patches+=previous.patches
         }
         pending=latest
-        if inFlightToken != 0 && CACurrentMediaTime() - inFlightSince > 0.1 {
-            inFlightToken=0
-        }
+        pruneStaleLocked(CACurrentMediaTime())
         scheduleLocked()
     }
 
@@ -435,8 +440,7 @@ final class FramePresenter {
         nextToken &+= 1
         if nextToken == 0 { nextToken = 1 }
         let token=nextToken
-        inFlightToken=token
-        inFlightSince=CACurrentMediaTime()
+        inFlight[token]=CACurrentMediaTime()
         lock.unlock()
         drawable.addPresentedHandler { [weak self] _ in
             self?.didPresent(token)
@@ -445,7 +449,7 @@ final class FramePresenter {
 
     private func didPresent(_ token:UInt64) {
         lock.lock()
-        if inFlightToken == token { inFlightToken=0 }
+        inFlight.removeValue(forKey: token)
         scheduleLocked()
         lock.unlock()
     }
@@ -454,7 +458,7 @@ final class FramePresenter {
         lock.lock()
         cancelled=true
         pending=nil
-        inFlightToken=0
+        inFlight.removeAll()
         lock.unlock()
     }
 }
