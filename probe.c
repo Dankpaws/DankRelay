@@ -146,6 +146,24 @@ static void bind_gpu(struct wl_client *c,void *data,uint32_t version,uint32_t id
     static const struct { __typeof__(import_buffer) *create_buffer; } impl={import_buffer};
     wl_resource_set_implementation(wl_resource_create(c,&gpu_interface,1,id),&impl,NULL,NULL);
 }
+// Only one tile is live at a time. fwrite consumes it before the next read.
+static unsigned char *scratch;
+static unsigned char *tile_buffer(size_t size) {
+    static size_t capacity;
+    if(size>capacity) {
+        size_t next=capacity ? capacity : 4096;
+        while(next<size) next*=2;
+        scratch=realloc(scratch,next);
+        if(!scratch) exit(1);
+        capacity=next;
+    }
+    return scratch;
+}
+static void init_output(void) {
+    // Supply storage explicitly: libc may ignore the size with a NULL buffer.
+    static char buffer[256*1024];
+    if(setvbuf(stdout,buffer,_IOFBF,sizeof buffer)) exit(1);
+}
 // Local replay records: sequence, kind, rectangle, payload size, then bytes.
 static void record(char kind,const void *bytes,size_t size) {
     printf("%d %c %d %d %d %d %zu\n",sequence,kind,x,y,w,h,size);
@@ -209,8 +227,7 @@ static void commit(struct wl_client *c,struct wl_resource *s) {
             fprintf(stderr,"upload_ms %.4f\n",now()-start);
         }
         if(w*h<=W*H/16) {
-            unsigned char *tile=malloc(w*h*4);
-            if(!tile) exit(1);
+            unsigned char *tile=tile_buffer((size_t)w*h*4);
             if(dma) {
                 glReadPixels(x,y,w,h,GL_BGRA,GL_UNSIGNED_BYTE,tile);
                 CHECK(glGetError());
@@ -225,7 +242,6 @@ static void commit(struct wl_client *c,struct wl_resource *s) {
                 fprintf(stderr,"tile_readback_bytes %d\n",w*h*4);
             }
             record('T',tile,w*h*4);
-            free(tile);
         } else {
             x=y=0;w=W;h=H;
             if(!video()) exit(1);
@@ -316,22 +332,35 @@ static double level,level_at,density,measured;
 
 // Roughly what the bridge's zlib level 1 will make of these pixels: runs and
 // repeats of the row above are cheap, new colors are not. Errs high. Stops
-// after the row that passes `limit` and reports the rows covered.
-static size_t tile_cost(const uint32_t *p,int width,int height,size_t limit,int *rows) {
+// at the first 16-row boundary reaching the limit. Keep the uncapped
+// estimate across strips, including vertical comparisons across their seams.
+static size_t scan_rows(const uint32_t *p,int width,int end,size_t limit,int *rows) {
     size_t cost=0;
-    int j=0;
-    for(;j<height;) {
-        const uint32_t *row=p+(size_t)j*width,*up=j ? row-width : NULL;
+    int j=*rows;
+    for(;j<end;) {
+        const uint32_t *row=p+(size_t)j*width;
         unsigned fresh=1,edges=1;
-        for(int i=1;i<width;i++) {
-            unsigned edge=row[i]!=row[i-1];
-            edges+=edge;
-            fresh+=edge & (up ? row[i]!=up[i] : 1u);
+        if(!j) {
+            for(int i=1;i<width;i++) edges+=row[i]!=row[i-1];
+            fresh=edges;
+        } else {
+            const uint32_t *up=row-width;
+            for(int i=1;i<width;i++) {
+                unsigned edge=row[i]!=row[i-1];
+                edges+=edge;
+                fresh+=edge & (row[i]!=up[i]);
+            }
         }
         cost+=fresh*4+edges+width/50;
         j++;
         if(cost>=limit && !(j&15)) break;
     }
+    *rows=j;
+    return cost;
+}
+static size_t tile_cost(const uint32_t *p,int width,int height,size_t limit,int *rows) {
+    int j=0;
+    size_t cost=scan_rows(p,width,height,limit,&j);
     size_t raw=(size_t)width*j*4;
     if(rows) *rows=j;
     return cost<raw ? cost : raw;
@@ -350,22 +379,22 @@ static int spend(size_t cost,double current) {
     else busy=level>=limit/4;
     return busy;
 }
-static unsigned char *read_tile(void) {
-    unsigned char *tile=malloc((size_t)w*h*4);
-    if(!tile) exit(1);
-    glReadPixels(x,y,w,h,GL_BGRA,GL_UNSIGNED_BYTE,tile);
+static int read_rows(unsigned char *tile,int first,int count) {
+    glReadPixels(x,y+first,w,count,GL_BGRA,GL_UNSIGNED_BYTE,tile+(size_t)first*w*4);
     int error=glGetError();
-    if(!error) return tile;
+    if(!error) return 1;
     fprintf(stderr,"tile readback: %x\n",error);
-    free(tile);
-    return NULL;
+    return 0;
+}
+static unsigned char *read_tile(void) {
+    unsigned char *tile=tile_buffer((size_t)w*h*4);
+    return read_rows(tile,0,h) ? tile : NULL;
 }
 static int send_staged(int left,int top,int width,int height) {
     x=left;y=top;w=width;h=height;
     unsigned char *tile=read_staged() ? read_tile() : NULL;
     if(!tile) return 0;
     record('T',tile,(size_t)w*h*4);
-    free(tile);
     sequence++;
     if(fflush(stdout)) exit(1);
     return 1;
@@ -439,11 +468,10 @@ int app_frame(int width,int height,int left,int top,int right,int bottom) {
             if(pass || spend(cost,current) || tile) break;
             look=1;  // Quiet again: this one goes out lossless after all.
         }
-        if(busy) { free(tile); tile=NULL; }
+        if(busy) tile=NULL;
     }
     if(tile) {
         record('T',tile,(size_t)w*h*4);
-        free(tile);
     } else {
         x=y=0;w=CUR_W;h=CUR_H;
         reference=owed_w=want=0;
@@ -492,15 +520,27 @@ static int settle_piece(void) {
     int full=y+ch>CUR_H ? CUR_H-y : ch,rows;
     y+=lossy_row;
     h=full-lossy_row;
-    unsigned char *tile=read_staged() ? read_tile() : NULL;
-    if(!tile) { reference=0; return -1; }
+    if(!read_staged()) { reference=0; return -1; }
     // At most 25 ms of link time per record, and below the bridge's audio mark.
     size_t limit=bitrate/8/40;
     if(limit>160000) limit=160000;
-    size_t cost=tile_cost((uint32_t*)tile,w,h,limit,&rows);
+    unsigned char *tile=tile_buffer((size_t)w*h*4);
+    // Start with the earliest possible cutoff (all pixels fresh), then
+    // project the cutoff from observed cost so flat cells finish in two reads.
+    size_t cost=0;
+    rows=0;
+    int end=(limit-1)/(5*w+w/50);
+    while(rows<h && cost<limit) {
+        end=(end&~15)+16;
+        if(end>h) end=h;
+        if(!read_rows(tile,rows,end-rows)) { reference=0; return -1; }
+        cost+=scan_rows((uint32_t*)tile,w,end,limit-cost,&rows);
+        end=(limit-1)*rows/cost;
+    }
     h=rows;
+    size_t raw=(size_t)w*h*4;
+    if(cost>raw) cost=raw;
     record('T',tile,(size_t)w*h*4);
-    free(tile);
     sequence++;
     if(fflush(stdout)) exit(1);
     lossy_row+=h;
@@ -538,6 +578,7 @@ int settle_tile(void) {
     return settle_piece();
 }
 int main(void) {
+    init_output();
     dma=1;
     const char *ew=getenv("DR_WIDTH"), *eh=getenv("DR_HEIGHT");
     if(ew && eh) {
@@ -550,6 +591,7 @@ int main(void) {
     int rc=run_app(display);
     wl_display_destroy_clients(display);
     wl_display_destroy(display);
+    free(scratch);
     close_encoder();
     graphics_finish();
     if(rc || !sequence) return 1;
@@ -558,6 +600,7 @@ int main(void) {
 }
 #else
 int main(int argc,char **argv) {
+    init_output();
     int shm_paced=argc==2 && !strcmp(argv[1],"--shm-paced");
     int dma_paced=argc==2 && !strcmp(argv[1],"--dma-paced");
     dma=dma_paced || (argc==2 && !strcmp(argv[1],"--dma"));
@@ -600,6 +643,7 @@ int main(int argc,char **argv) {
     wl_client_add_destroy_listener(wl_client_create(display,fds[0]),&end);
     wl_display_run(display);
     wl_display_destroy(display);
+    free(scratch);
     if(resource) CHECK(api.nvEncUnregisterResource(enc,resource));
     CHECK(api.nvEncDestroyBitstreamBuffer(enc,bitstream));
     CHECK(api.nvEncDestroyEncoder(enc));
