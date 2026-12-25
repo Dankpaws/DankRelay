@@ -39,6 +39,20 @@ final class QuicSession {
         self.group = group
     }
 
+    private static let hexDigits = Array("0123456789abcdef".utf8)
+
+    private static func hex(_ digest: SHA256.Digest) -> String {
+        String(unsafeUninitializedCapacity: 64) { bytes in
+            var i = 0
+            for byte in digest {
+                bytes[i] = hexDigits[Int(byte >> 4)]
+                bytes[i + 1] = hexDigits[Int(byte & 15)]
+                i += 2
+            }
+            return i
+        }
+    }
+
     static func connect(host: String, port: UInt16, fingerprint: String, token: String,
                         timeout: Double = 1.8) -> QuicSession? {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return nil }
@@ -57,7 +71,7 @@ final class QuicSession {
             guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate],
                   let leaf = chain.first else { complete(false); return }
             let der = SecCertificateCopyData(leaf) as Data
-            let fp = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+            let fp = hex(SHA256.hash(data: der))
             complete(fp == fingerprint)
         }, verifyQueue)
 
@@ -142,24 +156,47 @@ final class QuicSession {
         step()
     }
 
+    private static func compact(_ buffer: inout Data, _ readPos: inout Int) {
+        let consumed = readPos - buffer.startIndex
+        if readPos == buffer.endIndex {
+            buffer = Data()
+        } else if consumed >= 65536 && consumed * 2 >= buffer.count {
+            buffer.removeSubrange(buffer.startIndex..<readPos)
+        } else {
+            return
+        }
+        readPos = buffer.startIndex
+    }
+
     private func readControlLoop(_ conn: NWConnection, initial: Data) {
         var buf = initial
+        var readPos = buf.startIndex
         func drain() {
-            while let nl = buf.firstIndex(of: 10) {
-                let line = String(decoding: buf[..<nl], as: UTF8.self)
-                buf.removeSubrange(...nl)
-                if line == "detached" {
+            defer { Self.compact(&buf, &readPos) }
+            while let nl = buf[readPos...].firstIndex(of: 10) {
+                let line = buf[readPos..<nl]
+                readPos = nl + 1
+                let isClip = line.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                    bytes.starts(with: "clip ".utf8)
+                }
+                if isClip {
+                    if let data = Data(base64Encoded: line.dropFirst(5)),
+                       let text = String(data: data, encoding: .utf8) {
+                        onClipboard?(text)
+                    }
+                    continue
+                }
+                switch String(decoding: line, as: UTF8.self) {
+                case "detached":
                     lock.lock(); _detached = true; lock.unlock()
                     close()
                     return
-                } else if line == "audio-off" {
+                case "audio-off":
                     onAudioOff?()
-                } else if line == "clipboard-error" {
+                case "clipboard-error":
                     onClipboardError?()
-                } else if line.hasPrefix("clip "),
-                          let data = Data(base64Encoded: String(line.dropFirst(5))),
-                          let text = String(data: data, encoding: .utf8) {
-                    onClipboard?(text)
+                default:
+                    break
                 }
             }
         }
@@ -259,28 +296,66 @@ final class QuicSession {
         return count
     }
 
+    private static let silence = Data()
+    private typealias AudioHeader = (stamp: UInt64, length: Int, isOpus: Bool)
+
+    private static func audioHeader(_ bytes: Slice<UnsafeRawBufferPointer>) -> AudioHeader? {
+        var i = bytes.startIndex
+        func skipSpaces() {
+            while i < bytes.endIndex && bytes[i] == 32 { i += 1 }
+        }
+        // Match split(separator: " ") and Swift integer parsing, including + and -0.
+        func number() -> UInt64? {
+            skipSpaces()
+            guard i < bytes.endIndex else { return nil }
+            let negative = bytes[i] == 45
+            if negative || bytes[i] == 43 { i += 1 }
+            let start = i
+            var value: UInt64 = 0
+            while i < bytes.endIndex && bytes[i] != 32 {
+                let digit = bytes[i] &- 48
+                guard digit < 10 else { return nil }
+                let (product, overflow) = value.multipliedReportingOverflow(by: 10)
+                let (sum, carry) = product.addingReportingOverflow(UInt64(digit))
+                guard !overflow && !carry else { return nil }
+                value = sum
+                i += 1
+            }
+            guard i > start, !negative || value == 0 else { return nil }
+            return value
+        }
+
+        skipSpaces()
+        let isOpus = bytes[i...].starts(with: "opus ".utf8)
+        guard isOpus || bytes[i...].starts(with: "pcm ".utf8) else { return nil }
+        i += isOpus ? 5 : 4
+        guard let stamp = number(), let n = number(),
+              isOpus ? n <= 1275 : (n == 0 || n == 1920) else { return nil }
+        skipSpaces()
+        guard i == bytes.endIndex else { return nil }
+        return (stamp, Int(n), isOpus)
+    }
+
     private func pumpAudio(_ conn: NWConnection, initial: Data) {
         var pending = initial
+        var readPos = pending.startIndex
+        var header: AudioHeader?
         func drain() {
-            while true {
-                guard let nl = pending.firstIndex(of: 10) else { return }
-                let line = String(decoding: pending[..<nl], as: UTF8.self)
-                let parts = line.split(separator: " ")
-                guard parts.count == 3,
-                      (parts[0] == "opus" || parts[0] == "pcm"),
-                      let stamp = UInt64(parts[1]),
-                      let n = Int(parts[2]),
-                      (parts[0] == "opus" ? (0...1275).contains(n) : (n == 0 || n == 1920)) else {
-                    pending.removeSubrange(...nl)
-                    continue
+            defer { Self.compact(&pending, &readPos) }
+            while readPos < pending.endIndex {
+                if header == nil {
+                    guard let nl = pending[readPos...].firstIndex(of: 10) else { return }
+                    let start = pending.startIndex
+                    header = pending.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                        Self.audioHeader(bytes[(readPos - start)..<(nl - start)])
+                    }
+                    readPos = nl + 1
                 }
-                let payloadStart = pending.index(after: nl)
-                if pending.count - pending.distance(from: pending.startIndex, to: payloadStart) < n {
-                    return
-                }
-                let payload = Data(pending[payloadStart..<pending.index(payloadStart, offsetBy: n)])
-                pending.removeSubrange(pending.startIndex..<pending.index(payloadStart, offsetBy: n))
-                let isOpus = parts[0] == "opus"
+                guard let (stamp, n, isOpus) = header else { continue }
+                guard pending.endIndex - readPos >= n else { return }
+                let payload = n == 0 ? Self.silence : pending[readPos..<(readPos + n)]
+                readPos += n
+                header = nil
                 autoreleasepool { onAudio?(Double(stamp) / 1e9, payload, isOpus) }
             }
         }
