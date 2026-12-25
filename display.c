@@ -15,7 +15,9 @@ static int node;
 static GLuint texture,fbo,staged;
 static GLuint diff_program,bounds,snapshot,snapshot_fbo,staged_fbo,audit_readback;
 static int stage_w,stage_h;
-static int audit;
+static int audit,flush_stage,diff_enabled=-1;
+typedef void (*target_fn)(GLenum,void*);
+static target_fn image_target;
 const char *render_node_path(void) {
     static char path[128];
     const char *env=getenv("DR_RENDER_NODE");
@@ -44,6 +46,8 @@ static void require(int ok,const char *what) {
 }
 struct gbm_device *graphics_init(void) {
     audit=getenv("DR_FRAME_AUDIT")!=NULL;
+    const char *flush=getenv("DR_STAGE_FLUSH");
+    flush_stage=!audit && flush && !strcmp(flush,"1");
     const char *rpath=render_node_path();
     node=open(rpath,O_RDWR|O_CLOEXEC);
     if(node<0) { perror(rpath); exit(1); }
@@ -57,6 +61,8 @@ struct gbm_device *graphics_init(void) {
     require(eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,ctx),"surfaceless");
     const char *renderer=(const char*)glGetString(GL_RENDERER);
     require(renderer && strstr(renderer,"NVIDIA"),"NVIDIA renderer");
+    image_target=(target_fn)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    require(image_target!=NULL,"EGLImage texture extension");
     fprintf(stderr,"GL %s\n",renderer);
     return dev;
 }
@@ -68,11 +74,16 @@ static int usable(int ok,const char *what) {
     if(!ok) fprintf(stderr,"%s failed EGL=%x GL=%x\n",what,eglGetError(),glGetError());
     return ok;
 }
-int import_window(int fd,int width,int height,uint32_t format,uint32_t offset,
-                   uint32_t stride,uint64_t modifier) {
+static void discard_import(void) {
     glDeleteFramebuffers(1,&fbo);
     glDeleteTextures(1,&texture);
     fbo=texture=0;
+}
+int import_window(int fd,int width,int height,uint32_t format,uint32_t offset,
+                   uint32_t stride,uint64_t modifier) {
+    static int last_w,last_h;
+    static uint32_t last_format;
+    static uint64_t last_modifier;
     EGLAttrib attrs[]={
         EGL_WIDTH,width,EGL_HEIGHT,height,EGL_LINUX_DRM_FOURCC_EXT,format,
         EGL_DMA_BUF_PLANE0_FD_EXT,fd,EGL_DMA_BUF_PLANE0_OFFSET_EXT,offset,
@@ -81,22 +92,34 @@ int import_window(int fd,int width,int height,uint32_t format,uint32_t offset,
         EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,modifier>>32,EGL_NONE};
     EGLImage image=eglCreateImage(d,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,NULL,attrs);
     close(fd);
-    if(!usable(image!=EGL_NO_IMAGE,"DMA-BUF import")) return 0;
-    glGenTextures(1,&texture);
-    glBindTexture(GL_TEXTURE_2D,texture);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
-    typedef void (*target_fn)(GLenum,void*);
-    target_fn target=(target_fn)eglGetProcAddress("glEGLImageTargetTexture2DOES");
-    require(target!=NULL,"EGLImage texture extension");
-    target(GL_TEXTURE_2D,image);
-    int ok=usable(glGetError()==GL_NO_ERROR,"EGLImage texture");
+    if(!usable(image!=EGL_NO_IMAGE,"DMA-BUF import")) goto failed;
+    if(!texture) {
+        glGenTextures(1,&texture);
+        glBindTexture(GL_TEXTURE_2D,texture);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    } else glBindTexture(GL_TEXTURE_2D,texture);
+    image_target(GL_TEXTURE_2D,image);
     eglDestroyImage(d,image);
-    if(!ok) return 0;
-    glGenFramebuffers(1,&fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER,fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0);
-    return usable(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"DMA-BUF FBO");
+    if(!usable(glGetError()==GL_NO_ERROR,"EGLImage texture")) goto failed;
+    // The attachment follows level zero when the EGLImage replaces its storage.
+    int validate=!fbo || width!=last_w || height!=last_h ||
+                 format!=last_format || modifier!=last_modifier;
+    if(!fbo) {
+        glGenFramebuffers(1,&fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0);
+    } else glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+    if(validate) {
+        if(!usable(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"DMA-BUF FBO"))
+            goto failed;
+        last_w=width; last_h=height;
+        last_format=format; last_modifier=modifier;
+    }
+    return 1;
+failed:
+    discard_import();
+    return 0;
 }
 // NVENC can reject external EGLImage textures. Keep the copy on the GPU.
 GLuint stage_texture(void) {
@@ -148,12 +171,14 @@ GLuint stage_window(int width,int height) {
         glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8,CUR_W,CUR_H);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
         stage_w=CUR_W; stage_h=CUR_H;
-    }
+    } else glBindTexture(GL_TEXTURE_2D,staged);
     glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
-    glBindTexture(GL_TEXTURE_2D,staged);
     if(width!=CUR_W || height!=CUR_H) glClearTexImage(staged,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
     glCopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,width,height);
-    glFinish();
+    // Flush submits the copy but relies on NVENC's GL interop to order the
+    // subsequent map. Keep completion explicit unless opted in on a tested driver.
+    if(flush_stage) glFlush();
+    else glFinish();
     if(audit && width==W && height==H && CUR_W==W && CUR_H==H) audit_frame();
     int error=glGetError();
     if(error) {
@@ -168,9 +193,12 @@ int read_staged(void) {
         glGenFramebuffers(1,&staged_fbo);
         glBindFramebuffer(GL_READ_FRAMEBUFFER,staged_fbo);
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,staged,0);
-        if(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) return 0;
-    }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER,staged_fbo);
+        if(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteFramebuffers(1,&staged_fbo);
+            staged_fbo=0;
+            return 0;
+        }
+    } else glBindFramebuffer(GL_READ_FRAMEBUFFER,staged_fbo);
     return usable(glGetError()==GL_NO_ERROR,"staged read");
 }
 int stage_tile(int x,int y,int w,int h) {
@@ -206,6 +234,8 @@ static int init_diff(void) {
     glGetProgramiv(diff_program,GL_LINK_STATUS,&ok);
     if(!ok) return 0;
     glGenBuffers(1,&bounds);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER,bounds);
+    glBufferData(GL_SHADER_STORAGE_BUFFER,4*sizeof(GLuint),NULL,GL_STREAM_READ);
     return glGetError()==GL_NO_ERROR;
 }
 
@@ -219,15 +249,18 @@ static int ensure_snapshot(void) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER,snapshot_fbo);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,snapshot,0);
     int ok=glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+    if(glGetError()==GL_NO_ERROR && ok) return 1;
+    glDeleteFramebuffers(1,&snapshot_fbo);
+    glDeleteTextures(1,&snapshot);
+    snapshot_fbo=snapshot=0;
     glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
-    return glGetError()==GL_NO_ERROR && ok;
+    return 0;
 }
 
 int sparse_damage(int *x,int *y,int *w,int *h) {
-    static int enabled=-1;
     if((CUR_W&15) || (CUR_H&15)) return 0;
-    if(enabled<0) enabled=init_diff();
-    if(!enabled || !ensure_snapshot()) return 0;
+    if(diff_enabled<0) diff_enabled=init_diff();
+    if(!diff_enabled || !ensure_snapshot()) return 0;
     GLuint box[]={(GLuint)CUR_W,(GLuint)CUR_H,0,0};
     glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
     glBindTexture(GL_TEXTURE_2D,snapshot);
@@ -235,15 +268,15 @@ int sparse_damage(int *x,int *y,int *w,int *h) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D,staged);
     glActiveTexture(GL_TEXTURE0);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER,bounds);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof box,box,GL_STREAM_READ);
+    // BindBufferBase also sets the generic binding for update and readback.
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bounds);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,sizeof box,box);
     glUseProgram(diff_program);
     glDispatchCompute(CUR_W/16,CUR_H/16,1);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,0,sizeof box,box);
     glUseProgram(0);
-    if(glGetError()!=GL_NO_ERROR) { enabled=0; return 0; }
+    if(glGetError()!=GL_NO_ERROR) { diff_enabled=0; return 0; }
     if(!box[2]) { *w=*h=0; return 1; }
     if(box[2]>(GLuint)CUR_W || box[3]>(GLuint)CUR_H || box[0]>=box[2] || box[1]>=box[3] ||
        (box[2]-box[0])*(box[3]-box[1])>65536) return 0;
@@ -257,13 +290,10 @@ int sparse_damage(int *x,int *y,int *w,int *h) {
 void graphics_finish(void) {
     if(diff_program) glDeleteProgram(diff_program);
     glDeleteBuffers(1,&bounds);
-    glDeleteFramebuffers(1,&audit_readback);
-    glDeleteFramebuffers(1,&staged_fbo);
-    glDeleteFramebuffers(1,&snapshot_fbo);
-    glDeleteTextures(1,&snapshot);
-    glDeleteTextures(1,&staged);
-    glDeleteFramebuffers(1,&fbo);
-    glDeleteTextures(1,&texture);
+    diff_program=bounds=0;
+    diff_enabled=-1;
+    display_resize(0,0);
+    discard_import();
     eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
     eglDestroyContext(d,ctx);
     eglTerminate(d);
