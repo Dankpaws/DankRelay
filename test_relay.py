@@ -281,6 +281,21 @@ class RelayTest(unittest.TestCase):
         self.addCleanup(pool.shutdown)
         return server,r,keys,pool.submit(relay,peer,ctrl,w)
 
+    def test_mixed_records_during_partial_flush(self):
+        server,r,keys,task=self.run_relay()
+        video=b"0 V 0 0 640 480 524288\n"+bytes(range(256))*2048
+        header=b"1 T 0 0 64 64 16384"
+        pixels=b"ABCD"*4096
+        last=b"2 T 0 0 1 1 4\nlast"
+        server.sendall(video+header+b"\n"+pixels+last)
+        server.shutdown(socket.SHUT_WR)
+        expected=video+pack_record(header,memoryview(pixels))+last+b"detached\n"
+        received=bytearray()
+        while len(received)<len(expected) and select.select([r],[],[],3)[0]:
+            received.extend(os.read(r,16384))
+        task.result(timeout=3)
+        self.assertEqual(received,expected)
+
     def test_encoder_restart_and_detach(self):
         server,r,keys,task=self.run_relay()
         frame=b"0 V 0 0 3440 1440 4\nbase"

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VideoToolbox
 import Metal
@@ -18,25 +19,25 @@ private func check(_ status: OSStatus) throws {
     if status != noErr { throw Failure("VideoToolbox error \(status)") }
 }
 
-// Convert one Annex B access unit to length-prefixed HEVC samples.
-private func units(_ bytes: [UInt8]) throws -> [[UInt8]] {
-    var result = [[UInt8]](), start: Int?, zeros = 0
+// Ranges borrow the access unit only during decode.
+private func units(_ bytes: UnsafeBufferPointer<UInt8>) throws -> [Range<Int>] {
+    var result = [Range<Int>](), start: Int?, zeros = 0
     for (i, byte) in bytes.enumerated() {
         if byte == 1 && zeros >= 2 {
-            if let start { result.append(Array(bytes[start..<(i - zeros)])) }
+            if let start { result.append(start..<(i - zeros)) }
             start = i + 1
         }
         zeros = byte == 0 ? zeros + 1 : 0
     }
     guard let start, start < bytes.count else { throw Failure("Invalid HEVC access unit") }
-    result.append(Array(bytes[start...]))
+    result.append(start..<bytes.count)
     guard result.allSatisfy({ $0.count >= 2 }) else { throw Failure("Truncated HEVC unit") }
     return result
 }
 
 // Minimal big-endian bitreader for AV1 Sequence Header OBUs.
 private struct BitReader {
-    let bytes: [UInt8]
+    let bytes: UnsafeBufferPointer<UInt8>
     var bit = 0
     mutating func read(_ count: Int) throws -> Int {
         guard count >= 0 && bit + count <= bytes.count * 8 else { throw Failure("Truncated AV1 header") }
@@ -63,11 +64,9 @@ private struct BitReader {
 
 // Parse one AV1 temporal unit into ISO BMFF sample bytes (no temporal delimiter)
 // and an optional av1C configuration record when a Sequence Header OBU is present.
-func parseAV1(_ bytes: [UInt8]) throws -> (av1C: Data?, sample: Data) {
-    var sample = Data()
-    sample.reserveCapacity(bytes.count)
-    var seqObu: [UInt8]?
-    var seqPayload: [UInt8]?
+private func parseAV1(_ bytes: UnsafeBufferPointer<UInt8>, sample: inout Data) throws -> Data? {
+    var seqObu: Range<Int>?
+    var seqPayload: Range<Int>?
     var i = 0
     while i < bytes.count {
         let hdr = bytes[i]
@@ -92,17 +91,17 @@ func parseAV1(_ bytes: [UInt8]) throws -> (av1C: Data?, sample: Data) {
             end = bytes.count
         }
         if obuType == 1 && seqObu == nil {
-            seqObu = Array(bytes[i..<end])
-            seqPayload = Array(bytes[j..<end])
+            seqObu = i..<end
+            seqPayload = j..<end
         }
         if obuType != 2 { // Strip Temporal Delimiter OBU for ISO BMFF / VideoToolbox.
-            sample.append(contentsOf: bytes[i..<end])
+            sample.append(bytes.baseAddress!.advanced(by: i), count: end - i)
         }
         i = end
     }
     guard !sample.isEmpty else { throw Failure("Empty AV1 sample") }
-    guard let seqObu, let seqPayload else { return (nil, sample) }
-    var r = BitReader(bytes: seqPayload)
+    guard let seqObu, let seqPayload else { return nil }
+    var r = BitReader(bytes: UnsafeBufferPointer(rebasing: bytes[seqPayload]))
     let profile = try r.read(3)
     _ = try r.read(1) // still_picture
     let reduced = try r.read(1)
@@ -175,8 +174,8 @@ func parseAV1(_ bytes: [UInt8]) throws -> (av1C: Data?, sample: Data) {
         UInt8((tier0 << 7) | (highBit << 6) | (twelveBit << 5) | (mono << 4) | (subX << 3) | (subY << 2) | pos),
         0x00,
     ])
-    av1C.append(contentsOf: seqObu)
-    return (av1C, sample)
+    av1C.append(contentsOf: bytes[seqObu])
+    return av1C
 }
 
 final class Decoder {
@@ -204,20 +203,19 @@ final class Decoder {
         decWidth = width; decHeight = height
     }
 
-    private func configureHEVC(_ nals: [[UInt8]], width: Int, height: Int) throws {
-        let sets = try (32...34).map { type -> NSData in
-            guard let bytes = nals.first(where: { Int(($0[0] >> 1) & 63) == type }) else {
+    private func configureHEVC(_ bytes: UnsafeBufferPointer<UInt8>, _ nals: [Range<Int>],
+                               width: Int, height: Int) throws {
+        let sets = try (32...34).map { type -> Range<Int> in
+            guard let set = nals.first(where: { Int((bytes[$0.lowerBound] >> 1) & 63) == type }) else {
                 throw Failure("Missing HEVC parameter set")
             }
-            return NSData(data: Data(bytes))
+            return set
         }
-        let ptrs = sets.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
-        try withExtendedLifetime(sets) {
-            try check(CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                allocator: nil, parameterSetCount: 3, parameterSetPointers: ptrs,
-                parameterSetSizes: sets.map(\.length), nalUnitHeaderLength: 4,
-                extensions: nil, formatDescriptionOut: &format))
-        }
+        let ptrs = sets.map { bytes.baseAddress!.advanced(by: $0.lowerBound) }
+        try check(CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            allocator: nil, parameterSetCount: 3, parameterSetPointers: ptrs,
+            parameterSetSizes: sets.map { $0.count }, nalUnitHeaderLength: 4,
+            extensions: nil, formatDescriptionOut: &format))
         guard let format else { throw Failure("No HEVC format") }
         try openSession(format, width: width, height: height)
     }
@@ -230,38 +228,42 @@ final class Decoder {
         try openSession(format, width: width, height: height)
     }
 
-    func decode(_ kind: String, width: Int, height: Int, _ bytes: [UInt8]) throws -> CVPixelBuffer {
+    // CoreMedia gets its own copy below, so this storage can be reused immediately.
+    private var sample = Data()
+    func decode(_ kind: String, width: Int, height: Int, _ bytes: UnsafeBufferPointer<UInt8>) throws -> CVPixelBuffer {
         if codec != kind || decWidth != width || decHeight != height {
             if let session { VTDecompressionSessionInvalidate(session) }
             session = nil; format = nil
         }
         codec = kind
-        let sample: Data
+        sample.removeAll(keepingCapacity: true)
+        sample.reserveCapacity(bytes.count)
         if kind == "A" {
-            let parsed = try parseAV1(bytes)
+            let config = try parseAV1(bytes, sample: &sample)
             if session == nil {
-                guard let av1C = parsed.av1C else { throw Failure("Missing AV1 sequence header") }
+                guard let av1C = config else { throw Failure("Missing AV1 sequence header") }
                 bitDepth = (av1C.count > 2 && (av1C[2] & 0x40) != 0) ? 10 : 8
                 try configureAV1(av1C, width: width, height: height)
             }
-            sample = parsed.sample
         } else {
             let nals = try units(bytes)
-            if session == nil { bitDepth = 8; try configureHEVC(nals, width: width, height: height) }
-            var buf = Data()
-            for nal in nals where !(32...34).contains((nal[0] >> 1) & 63) {
-                var size = UInt32(nal.count).bigEndian
-                withUnsafeBytes(of: &size) { buf.append(contentsOf: $0) }
-                buf.append(contentsOf: nal)
+            if session == nil {
+                bitDepth = 8
+                try configureHEVC(bytes, nals, width: width, height: height)
             }
-            sample = buf
+            for nal in nals where !(32...34).contains((bytes[nal.lowerBound] >> 1) & 63) {
+                var size = UInt32(nal.count).bigEndian
+                withUnsafeBytes(of: &size) { sample.append(contentsOf: $0) }
+                sample.append(bytes.baseAddress!.advanced(by: nal.lowerBound), count: nal.count)
+            }
         }
+        guard !sample.isEmpty else { throw Failure("Empty sample") }
         guard let session, let format else { throw Failure("No video decoder") }
         var block: CMBlockBuffer?
         try check(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil,
             blockLength: sample.count, blockAllocator: nil, customBlockSource: nil,
             offsetToData: 0, dataLength: sample.count, flags: 0, blockBufferOut: &block))
-        guard let block, !sample.isEmpty else { throw Failure("Empty sample") }
+        guard let block else { throw Failure("Empty sample") }
         try sample.withUnsafeBytes { p in
             try check(CMBlockBufferReplaceDataBytes(with: p.baseAddress!, blockBuffer: block,
                                                      offsetIntoDestination: 0, dataLength: p.count))
@@ -322,26 +324,54 @@ final class Canvas {
         width = w; height = h
     }
 
-    func update(_ kind: String, _ rect: MTLRegion, _ bytes: [UInt8]) throws {
-        if kind == "V" || kind == "A" {
-            try resize(rect.size.width, rect.size.height)
-        }
-        guard let cmd = queue.makeCommandBuffer(), let blit = cmd.makeBlitCommandEncoder()
-        else { throw Failure("Metal command failed") }
+    // One producer. Only the completion handler for this slot can release it
+    // after submission, even when video and tile commands alternate.
+    private final class Slot {
+        let available = DispatchSemaphore(value: 1)
+        var upload: MTLBuffer?
+    }
+    private let slots = [Slot(), Slot()]
+    private var nextSlot = 0
+
+    private func update(_ kind: String, _ rect: MTLRegion, _ bytes: UnsafeBufferPointer<UInt8>) throws {
         var image: CVPixelBuffer?
         var wrapped: CVMetalTexture?
+        var source: MTLTexture?
         if kind == "V" || kind == "A" {
-            image = try decoder.decode(kind, width: width, height: height, bytes)
-            try check(CVMetalTextureCacheCreateTextureFromImage(nil, cache!, image!, nil,
+            try resize(rect.size.width, rect.size.height)
+            let frame = try decoder.decode(kind, width: width, height: height, bytes)
+            image = frame
+            guard let cache else { throw Failure("No decoder texture cache") }
+            if frames > 0 && frames % 120 == 0 { CVMetalTextureCacheFlush(cache, 0) }
+            try check(CVMetalTextureCacheCreateTextureFromImage(nil, cache, frame, nil,
                 .bgra8Unorm, width, height, 0, &wrapped))
             guard let wrapped, let src = CVMetalTextureGetTexture(wrapped) else {
                 throw Failure("No decoder texture")
             }
-            blit.copy(from: src, to: texture)
+            source = src
+        }
+
+        let slot = slots[nextSlot]
+        let available = slot.available
+        available.wait()
+        var submitted = false
+        defer { if !submitted { available.signal() } }
+        errorLock.lock()
+        let previous = renderError
+        errorLock.unlock()
+        if let previous { throw previous }
+        if source == nil && (slot.upload?.length ?? 0) < bytes.count {
+            slot.upload = device.makeBuffer(length: bytes.count, options: .storageModeShared)
+            guard slot.upload != nil else { throw Failure("Tile upload failed") }
+        }
+        guard let cmd = queue.makeCommandBuffer(), let blit = cmd.makeBlitCommandEncoder()
+        else { throw Failure("Metal command failed") }
+        if let source {
+            blit.copy(from: source, to: texture)
             frames += 1
         } else {
-            guard let src = device.makeBuffer(bytes: bytes, length: bytes.count, options: .storageModeShared)
-            else { throw Failure("Tile upload failed") }
+            let src = slot.upload!
+            memcpy(src.contents(), bytes.baseAddress!, bytes.count)
             blit.copy(from: src, sourceOffset: 0, sourceBytesPerRow: rect.size.width*4,
                 sourceBytesPerImage: bytes.count, sourceSize: rect.size, to: texture,
                 destinationSlice: 0, destinationLevel: 0, destinationOrigin: rect.origin)
@@ -349,22 +379,19 @@ final class Canvas {
         }
         blit.endEncoding()
         if pipeline {
-            slots.wait()
-            errorLock.lock()
-            let previous=renderError
-            errorLock.unlock()
-            if let previous { slots.signal(); throw previous }
-            let keep=(image,wrapped)
-            cmd.addCompletedHandler { [weak self,slots] result in
+            let keep = (image, wrapped)
+            cmd.addCompletedHandler { [weak self] result in
                 withExtendedLifetime(keep) {}
-                if let error=result.error,let self {
+                if let error = result.error, let self {
                     self.errorLock.lock()
-                    self.renderError=error
+                    self.renderError = error
                     self.errorLock.unlock()
                 }
-                slots.signal()
+                available.signal()
             }
-            lastUpdate=cmd
+            nextSlot = (nextSlot + 1) % slots.count
+            submitted = true
+            lastUpdate = cmd
             cmd.commit()
             return
         }
@@ -383,7 +410,6 @@ final class Canvas {
     var receivedAt=0.0, payloadSize=0
     var hostElapsed=0.0, updateMS=0.0
     var pipeline=false
-    private let slots=DispatchSemaphore(value:2)
     private let errorLock=NSLock()
     private var renderError:Error?
     private var lastUpdate:MTLCommandBuffer?
@@ -407,28 +433,64 @@ final class Canvas {
         }
         return "P\(frames+patches) \(edges) \(dark*100/(32*width))"
     }
-    var verifyTile: ((MTLRegion,[UInt8]) throws -> Void)?
+    var verifyTile: ((MTLRegion, UnsafeBufferPointer<UInt8>) throws -> Void)?
     func consume(_ input: FileHandle, present: () throws -> Void) throws {
-        var pending = Data(), seq = 0
-        var chunk = [UInt8](repeating: 0, count: 65536)
-        func read() throws {
-            // Read what the pipe has now, even if it is just a small tile.
+        try consume(read: { dst in
             var count: Int
             repeat {
-                count = chunk.withUnsafeMutableBytes { Darwin.read(input.fileDescriptor,$0.baseAddress,$0.count) }
+                count = Darwin.read(input.fileDescriptor, dst.baseAddress, dst.count)
             } while count < 0 && errno == EINTR
-            guard count > 0 else { throw Failure("Stream interrupted") }
-            pending.append(contentsOf: chunk.prefix(count))
+            return count
+        }, present: present)
+    }
+
+    func consume(read: (UnsafeMutableRawBufferPointer) throws -> Int, present: () throws -> Void) throws {
+        let chunk = 262144, maxPayload = 16777216
+        var pending = [UInt8](repeating: 0, count: chunk)
+        var pixels = [UInt8]()
+        var offset = 0, limit = 0, seq = 0
+        // Only [offset, limit) is live. Read directly into the unused tail.
+        func refill() throws {
+            if offset == limit {
+                offset = 0
+                limit = 0
+            } else if offset >= chunk {
+                limit -= offset
+                pending.withUnsafeMutableBytes { dst in
+                    let base = dst.baseAddress!
+                    memmove(base, base.advanced(by: offset), limit)
+                }
+                offset = 0
+            }
+            if limit == pending.count {
+                // A maximum-size record may start just below the compaction threshold.
+                let growth = min(limit, maxPayload + chunk - limit)
+                guard growth > 0 else { throw Failure("Oversized record") }
+                pending.append(contentsOf: repeatElement(UInt8(0), count: growth))
+            }
+            let end = min(pending.count, limit + chunk)
+            let count = try pending.withUnsafeMutableBytes { dst in
+                try read(UnsafeMutableRawBufferPointer(rebasing: dst[limit..<end]))
+            }
+            guard count > 0 && count <= end - limit else { throw Failure("Stream interrupted") }
+            limit += count
+        }
+        func readHeader() throws -> String {
+            var scanned = 0
+            while true {
+                if let end = pending[(offset + scanned)..<limit].firstIndex(of: 10) {
+                    guard end - offset <= 360000 else { throw Failure("Invalid header") }
+                    let line = String(decoding: pending[offset..<end], as: UTF8.self)
+                    offset = end + 1
+                    return line
+                }
+                scanned = limit - offset
+                if scanned > 360000 { throw Failure("Oversized header") }
+                try refill()
+            }
         }
         while true {
-            while !pending.contains(10) {
-                if pending.count > 360000 { throw Failure("Oversized header") }
-                try read()
-            }
-            let end = pending.firstIndex(of: 10)!
-            guard end - pending.startIndex <= 360000 else { throw Failure("Invalid header") }
-            let line = String(decoding: pending[..<end], as: UTF8.self)
-            pending.removeSubrange(...end)
+            let line = try readHeader()
             if line.hasPrefix("clip ") {
                 if let data = Data(base64Encoded: String(line.dropFirst(5))),
                    let text = String(data: data, encoding: .utf8) {
@@ -455,9 +517,9 @@ final class Canvas {
                       isOpus ? (0...1275).contains(n) : (n==0 || n==1920) else {
                     throw Failure("Invalid audio record")
                 }
-                while pending.count<n { try read() }
-                autoreleasepool { audio?.receive(time,Data(pending.prefix(n)),opus:isOpus) }
-                pending.removeFirst(n)
+                while limit - offset < n { try refill() }
+                autoreleasepool { audio?.receive(time,Data(pending[offset..<(offset + n)]),opus:isOpus) }
+                offset += n
                 continue
             }
             if line == "clipboard-error" { clipboardError?(); continue }
@@ -471,7 +533,7 @@ final class Canvas {
             let f = line.split(separator: " ")
             guard f.count == 7, Int(f[0]) == seq, let x = Int(f[2]), let y = Int(f[3]),
                   let w = Int(f[4]), let h = Int(f[5]), let n = Int(f[6]),
-                  (1...16777216).contains(n),
+                  (1...maxPayload).contains(n),
                   (((f[1] == "V" || f[1] == "A") && x == 0 && y == 0 &&
                     (640...7680).contains(w) && (480...4320).contains(h)) ||
                    (seq > 0 && (1...width).contains(w) && (1...height).contains(h) &&
@@ -479,21 +541,12 @@ final class Canvas {
                     w*h <= width*height/16 &&
                     ((f[1] == "T" && n == w*h*4) || (f[1] == "Z" && n < w*h*4))))
             else { throw Failure("Invalid stream record \(seq)") }
-            while pending.count < n { try read() }
+            while limit - offset < n { try refill() }
             if let sent=self.stamp { echo?(sent); self.stamp=nil }
             receivedAt=CACurrentMediaTime()
             payloadSize=n
             let received=ProcessInfo.processInfo.systemUptime
-            var payload = Array(pending.prefix(n))
-            pending.removeFirst(n)
-            if f[1] == "Z" {
-                var length = uLongf(w*h*4)
-                var pixels = [UInt8](repeating:0,count:w*h*4)
-                guard uncompress(&pixels,&length,payload,uLong(n)) == Z_OK,
-                      length == w*h*4 else { throw Failure("Invalid compressed tile") }
-                payload = pixels
-            }
-            try autoreleasepool {
+            func apply(_ payload: UnsafeBufferPointer<UInt8>) throws {
                 let region=MTLRegionMake2D(x,y,w,h)
                 try update(String(f[1]), region, payload)
                 lastVideo = f[1] == "V" || f[1] == "A"
@@ -504,6 +557,21 @@ final class Canvas {
                 try present()
                 if f[1] != "V" && f[1] != "A" { try verifyTile?(region,payload) }
             }
+            try autoreleasepool {
+                try pending.withUnsafeBufferPointer { storage in
+                    let payload = UnsafeBufferPointer(rebasing: storage[offset..<(offset + n)])
+                    guard f[1] == "Z" else { return try apply(payload) }
+                    let size = w * h * 4
+                    if pixels.count < size { pixels = [UInt8](repeating: 0, count: size) }
+                    var length = uLongf(size)
+                    let status = pixels.withUnsafeMutableBufferPointer { dst in
+                        uncompress(dst.baseAddress!, &length, payload.baseAddress!, uLong(n))
+                    }
+                    guard status == Z_OK, length == size else { throw Failure("Invalid compressed tile") }
+                    try pixels.withUnsafeBufferPointer { try apply(UnsafeBufferPointer(rebasing: $0[..<size])) }
+                }
+            }
+            offset += n
             seq += 1
         }
     }

@@ -40,6 +40,7 @@ NVENCSTATUS NVENCAPI NvEncodeAPICreateInstance(NV_ENCODE_API_FUNCTION_LIST *f) {
 // A model of the screen: what the app drew, what was staged for the encoder,
 // and what the viewer shows after parsing the real records. Video is lossy.
 static int locked,stage_ok=1,from_staged,sparse_on,reads;
+static size_t read_bytes;
 static uint32_t client[W*H],staged[W*H],viewer[W*H];
 static FILE *in;
 static struct { char kind; int x,y,w,h; size_t size; } got;
@@ -76,6 +77,7 @@ int run_app(struct wl_display *p) { return 0; }
 void glReadPixels(GLint l,GLint t,GLsizei c,GLsizei r2,GLenum f,GLenum type,void *p) {
     assert(from_staged);
     reads++;
+    read_bytes+=(size_t)c*r2*4;
     for(int j=0;j<r2;j++) memcpy((uint32_t*)p+j*c,staged+(t+j)*CUR_W+l,c*4);
 }
 GLenum glGetError(void) { return 0; }
@@ -180,9 +182,12 @@ static void settle_test(void) {
     assert(app_frame(CUR_W,CUR_H,0,0,CUR_W,CUR_H) && settle_arm()==SETTLE_WAIT);
     clock_ms+=SETTLE_WAIT;
     for(int i=0;i<20;i++) {
+        size_t before=read_bytes;
         ms=tick();
         view();
         assert(got.size<=864*16*4 && ms>=got.size*.7*16000/4000000);
+        // Dense pieces should never read ahead into the next record.
+        assert(read_bytes-before==got.size);
     }
     set_bitrate(60000000);
     // A lost encoder leaves nothing to clean up from.
@@ -398,6 +403,7 @@ int main(void) {
     char path[]="/tmp/dr-encoder.XXXXXX";
     int fd=mkstemp(path);
     if(fd<0 || !freopen(path,"w",stdout) || !(in=fopen(path,"r"))) return 1;
+    init_output();
     close(fd);
     unlink(path);
     dma=1;
@@ -442,4 +448,5 @@ int main(void) {
     hold_test();
     busy_test();
     fuzz_test();
+    free(scratch);
 }

@@ -99,7 +99,7 @@ func run(_ task: Process, _ canvas: Canvas, tryQuic: Bool = false,
             q.onClipboardError = { [weak canvas] in canvas?.clipboardError?() }
             onTransport?(q)
             do {
-                try canvas.consume(q.videoHandle, present: present)
+                try canvas.consume(read: q.readVideo, present: present)
             } catch {
                 if q.detached { throw Detached() }
                 throw error
@@ -118,6 +118,7 @@ final class Renderer {
     var probeCommand:MTLCommandBuffer?
     let canvas: Canvas
     let pipeline: MTLRenderPipelineState
+    private let pass = MTLRenderPassDescriptor()
     init(_ canvas: Canvas) throws {
         self.canvas = canvas
         let source = """
@@ -139,12 +140,15 @@ final class Renderer {
         desc.fragmentFunction = lib.makeFunction(name: "fragmentMain")
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
         pipeline = try canvas.device.makeRenderPipelineState(descriptor: desc)
+        let out = pass.colorAttachments[0]!
+        out.loadAction = .clear
+        out.storeAction = .store
+        out.clearColor = MTLClearColorMake(0,0,0,1)
     }
     func draw(_ target: MTLTexture, drawable: CAMetalDrawable? = nil) throws {
-        let pass = MTLRenderPassDescriptor()
         let out = pass.colorAttachments[0]!
-        out.texture = target; out.loadAction = .clear; out.storeAction = .store
-        out.clearColor = MTLClearColorMake(0,0,0,1)
+        out.texture = target
+        defer { out.texture = nil }
         guard let command = canvas.queue.makeCommandBuffer(),
               let encoder = command.makeRenderCommandEncoder(descriptor: pass)
         else { throw Failure("Display unavailable") }

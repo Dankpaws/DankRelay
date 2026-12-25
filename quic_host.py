@@ -13,9 +13,9 @@ import hmac
 import os
 from pathlib import Path
 import secrets
+import socket
 import sys
 import threading
-import time
 
 ROOT = Path(__file__).resolve().parent
 
@@ -54,6 +54,7 @@ class QuicSink:
         self._proto = None
         self._closed = False
         self._pending_video = 0
+        self._queued_video = 0
         self._lock = threading.Lock()
 
     def _bind(self, proto):
@@ -61,41 +62,49 @@ class QuicSink:
 
     def video_queued(self):
         p = self._proto
-        if not p or p.closed or p.video_sid is None:
+        if self._closed or not p or p.closed:
             return 0
-        stream = p._quic._streams.get(p.video_sid)
-        buf = len(stream.sender._buffer) if stream else 0
+        return self._queued_video
+
+    def _publish_video_queue(self, buffered, completed=0):
+        # Publish one snapshot so a reader never sees a gap or double count
+        # as a callback moves its payload into aioquic's unacked buffer.
         with self._lock:
-            pending = self._pending_video
-        return buf + pending
+            self._pending_video -= completed
+            self._queued_video = buffered + self._pending_video
 
     def _send_video_on_loop(self, proto, data):
-        with self._lock:
-            self._pending_video = max(0, self._pending_video - len(data))
-        proto.send_video(data)
+        try:
+            proto.send_video(data)
+        finally:
+            self._publish_video_queue(proto.video_buffered(), len(data))
 
     def send_video(self, data):
         if not self._closed and self._proto:
-            payload = bytes(data)
+            payload = data if isinstance(data, bytes) else bytes(data)
             with self._lock:
                 self._pending_video += len(payload)
+                self._queued_video += len(payload)
             try:
                 self._loop.call_soon_threadsafe(self._send_video_on_loop, self._proto, payload)
             except RuntimeError:
                 with self._lock:
-                    self._pending_video = max(0, self._pending_video - len(payload))
+                    self._pending_video -= len(payload)
+                    self._queued_video -= len(payload)
 
     def send_audio(self, data):
         if not self._closed and self._proto:
             try:
-                self._loop.call_soon_threadsafe(self._proto.send_audio, bytes(data))
+                payload = data if isinstance(data, bytes) else bytes(data)
+                self._loop.call_soon_threadsafe(self._proto.send_audio, payload)
             except RuntimeError:
                 pass
 
     def send_control(self, data):
         if not self._closed and self._proto:
             try:
-                self._loop.call_soon_threadsafe(self._proto.send_control, bytes(data))
+                payload = data if isinstance(data, bytes) else bytes(data)
+                self._loop.call_soon_threadsafe(self._proto.send_control, payload)
             except RuntimeError:
                 pass
 
@@ -159,6 +168,28 @@ def start(output=1, ssh_in=0, timeout=2.0):
             self._auth_buf = bytearray()
             self._pipe_buf = bytearray()
             self._writer_on = False
+            self._flush_handle = None
+
+        def video_buffered(self):
+            stream = self._quic._streams.get(self.video_sid)
+            return len(stream.sender._buffer) if stream else 0
+
+        def _schedule_transmit(self):
+            if self._flush_handle is None:
+                self._flush_handle = loop.call_soon(self._flush_transmit)
+
+        def _flush_transmit(self):
+            self._flush_handle = None
+            self.transmit()
+
+        def transmit(self):
+            # An incoming packet or timer can flush pending writes first.
+            if self._flush_handle is not None:
+                self._flush_handle.cancel()
+                self._flush_handle = None
+            super().transmit()
+            if self.video_sid is not None:
+                state["sink"]._publish_video_queue(self.video_buffered())
 
         def _flush_pipe(self):
             nonlocal ctrl_w
@@ -209,7 +240,7 @@ def start(output=1, ssh_in=0, timeout=2.0):
         def send_video(self, data):
             if not self.closed and self.video_sid is not None:
                 self._quic.send_stream_data(self.video_sid, data)
-                self.transmit()
+                self._schedule_transmit()
 
         def send_audio(self, data):
             if not self.closed and self.audio_sid is not None:
@@ -217,12 +248,12 @@ def start(output=1, ssh_in=0, timeout=2.0):
                 if stream and len(stream.sender._buffer) > 262144:
                     return
                 self._quic.send_stream_data(self.audio_sid, data)
-                self.transmit()
+                self._schedule_transmit()
 
         def send_control(self, data):
             if not self.closed and self.ctrl_sid is not None:
                 self._quic.send_stream_data(self.ctrl_sid, data)
-                self.transmit()
+                self._schedule_transmit()
 
         def quic_event_received(self, event):
             if isinstance(event, ConnectionTerminated):
@@ -273,6 +304,8 @@ def start(output=1, ssh_in=0, timeout=2.0):
         stop_ev = asyncio.Event()
 
         async def main():
+            # These windows govern inbound streams. The peer grants video
+            # send credit, and none of the streams use QUIC DATAGRAM frames.
             cfg = QuicConfiguration(
                 alpn_protocols=["dankrelay-1"],
                 is_client=False,
@@ -283,6 +316,13 @@ def start(output=1, ssh_in=0, timeout=2.0):
             cfg.certificate = cert
             cfg.private_key = key
             srv = await serve("0.0.0.0", 0, configuration=cfg, create_protocol=RelayProtocol)
+            sock = srv._transport.get_extra_info("socket")
+            if sock is not None:
+                for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, option, 4 * 1024 * 1024)
+                    except OSError:
+                        pass  # Keep the OS default if tuning is unavailable.
             state["port"] = srv._transport.get_extra_info("sockname")[1]
             ready_ev.set()
             try:
