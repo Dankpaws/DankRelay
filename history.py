@@ -1,9 +1,11 @@
 """Owner-only, volatile Plasma performance history. No frame or input data."""
+import atexit
 from collections import deque
 import ctypes as c
 import json
 import os
 from pathlib import Path
+import selectors
 import socket
 import subprocess
 import sys
@@ -28,18 +30,46 @@ def ensure():
                         str(Path(__file__).resolve()),"--serve"],timeout=3,check=False)
 
 
+_client=None
+_client_root=None
+
+
+@atexit.register
+def _disconnect():
+    global _client
+    if _client is not None:
+        _client.close()
+        _client=None
+
+
 def publish(line,counters,root=ROOT):
     """Counters accumulate through a missed report. Never hold up input."""
+    global _client,_client_root
     if len(line)>192 or len(line.split())!=len(FIELDS)-3:
         return
-    try:
-        with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as client:
-            client.setblocking(False)
-            client.connect(str(root/"history.sock"))
-            client.sendall(line+b" "+b" ".join(str(n).encode() for n in counters))
+    if root!=_client_root:
+        _disconnect()
+        _client_root=root
+    packet=line+b" "+b" ".join(str(n).encode() for n in counters)
+    # Retry a stale connection once, including against a one-shot server.
+    for _ in range(2):
+        cached=_client is not None
+        try:
+            if not cached:
+                _client=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                _client.setblocking(False)
+                _client.connect(str(root/"history.sock"))
+            _client.sendall(packet)
             counters[:]=[0,0,0]
-    except OSError:
-        pass
+            return
+        except BlockingIOError:
+            if not cached:
+                _disconnect()
+            return  # Keep an established socket under backpressure.
+        except OSError:
+            _disconnect()
+            if not cached:
+                return
 
 
 def gpu_reader():
@@ -59,11 +89,12 @@ def gpu_reader():
     except (OSError,AttributeError):
         return dict
 
+    util=(c.c_uint*2)()
+    mem=(c.c_ulonglong*3)()
+    enc,period=c.c_uint(),c.c_uint()
+
     def sample():
         result={}
-        util=(c.c_uint*2)()
-        mem=(c.c_ulonglong*3)()
-        enc,period=c.c_uint(),c.c_uint()
         if not utilization(device,util):
             result["gpu_pct"]=util[0]
         if not encoder(device,c.byref(enc),c.byref(period)):
@@ -105,14 +136,22 @@ def serve(root=ROOT):
         listener.bind(str(path))
         path.chmod(0o600)
         listener.listen(8)
-        listener.settimeout(1)
+        selector=selectors.DefaultSelector()
+        selector.register(listener,selectors.EVENT_READ)
         try:
             while True:
                 expire(rows,time.clock_gettime(time.CLOCK_BOOTTIME))
-                try:
-                    conn,_=listener.accept()
-                    with conn:
-                        conn.settimeout(.2)
+                for key,_ in selector.select(1):
+                    conn=key.fileobj
+                    if conn is listener:
+                        try:
+                            client,_=listener.accept()
+                        except OSError:
+                            continue
+                        client.settimeout(.2)
+                        selector.register(client,selectors.EVENT_READ)
+                        continue
+                    try:
                         data=conn.recv(512)
                         now=time.clock_gettime(time.CLOCK_BOOTTIME)
                         expire(rows,now)
@@ -124,9 +163,16 @@ def serve(root=ROOT):
                         elif row:=parse(data):
                             row.update(gpu(),unix_ms=time.time_ns()//1000000)
                             rows.append((now,json.dumps(row,separators=(",",":")).encode()))
-                except (OSError,ValueError):
-                    continue
+                            continue  # Publishers can send more reports.
+                    except (OSError,ValueError):
+                        pass
+                    selector.unregister(conn)
+                    conn.close()
         finally:
+            for key in selector.get_map().values():
+                if key.fileobj is not listener:
+                    key.fileobj.close()
+            selector.close()
             path.unlink(missing_ok=True)
 
 

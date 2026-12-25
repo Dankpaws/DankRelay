@@ -1,5 +1,6 @@
 import os
 import select
+import selectors
 import socket
 import subprocess
 import sys
@@ -10,7 +11,8 @@ import zlib
 from collections import deque
 import history
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 import desktop
@@ -31,6 +33,62 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(len(rows),2)
         history.expire(rows,3599)
         self.assertFalse(rows)
+
+    def test_history_persistent_and_one_shot(self):
+        line=b"1000 60 0 10000 55 15000 22000 24000 30000 32000 34000 0"
+        self.addCleanup(history._disconnect)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            code=("import history,sys; history.gpu_reader=lambda:dict; "
+                  "history.serve(history.Path(sys.argv[1]))")
+            with subprocess.Popen([sys.executable,"-c",code,tmp]) as server:
+                try:
+                    deadline=time.monotonic()+3
+                    while True:
+                        try:
+                            self.assertEqual(list(history.read(root=root)),[])
+                            break
+                        except (FileNotFoundError,ConnectionRefusedError):
+                            if time.monotonic()>=deadline:
+                                raise
+                            time.sleep(.005)
+                    history.publish(line,[1,0,0],root)
+                    first=history._client
+                    self.assertFalse(first.getblocking())
+                    history.publish(line,[2,0,0],root)
+                    self.assertIs(history._client,first)
+                    with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as client:
+                        client.connect(str(root/"history.sock"))
+                        client.sendall(line+b" 3 0 0")
+                    while True:
+                        rows=list(history.read(root=root))
+                        if len(rows)>=3 or time.monotonic()>=deadline:
+                            break
+                        time.sleep(.005)
+                    self.assertCountEqual([r["bridge_audio_drops"] for r in rows],[1,2,3])
+                finally:
+                    server.terminate()
+
+    def test_history_reconnect(self):
+        line=b"1000 60 0 10000 55 15000 22000 24000 30000 32000 34000 0"
+        self.addCleanup(history._disconnect)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as listener:
+                listener.bind(str(root/"history.sock"))
+                listener.listen()
+                listener.settimeout(1)
+                for n in (1,2):
+                    counters=[n,0,0]
+                    history.publish(line,counters,root)
+                    self.assertEqual(counters,[0,0,0])
+                    conn,_=listener.accept()
+                    with conn:
+                        conn.settimeout(1)
+                        self.assertEqual(conn.recv(512),line+b" %d 0 0"%n)
+            counters=[3,4,5]
+            history.publish(line,counters,root)
+            self.assertEqual(counters,[3,4,5])
 
     @patch("desktop.PLASMA",True)
     @patch("sys.argv",["desktop.py","--plasma","--history"])
@@ -203,6 +261,43 @@ class RelayTest(unittest.TestCase):
         server.shutdown(socket.SHUT_WR)
         task.result(timeout=3)
 
+    def test_child_poll_cadence_timeout_and_eof(self):
+        for mode in ("busy","timeout","eof"):
+            source,writer=socket.socketpair()
+            with self.subTest(mode=mode),source,writer,socket.socket() as listener:
+                child=Mock()
+                child.poll.side_effect=[None,0]
+                ready={source:selectors.EVENT_READ}
+                events=[ready,ready] if mode=="busy" else [{} if mode=="timeout" else ready]
+                host=SimpleNamespace(stdin=writer,stdout=source)
+                with patch.object(desktop,"time") as clock, \
+                        patch.object(desktop._Selector,"select",side_effect=events) as wait, \
+                        patch("desktop.os.read",return_value=b"" if mode=="eof" else b"reset\n"):
+                    clock.monotonic.side_effect=[10,10.125,10.25]
+                    desktop.serve(listener,host,[child])
+                self.assertEqual(child.poll.call_count,2)
+                self.assertEqual(wait.call_count,len(events))
+
+    def test_selector_write_transitions(self):
+        left,right=socket.socketpair()
+        with left,right,selectors.DefaultSelector() as backend, \
+                patch("desktop.selectors.DefaultSelector",return_value=backend), \
+                patch.object(backend,"modify",wraps=backend.modify) as modify:
+            poller=desktop._Selector()
+            read,write=selectors.EVENT_READ,selectors.EVENT_WRITE
+            poller.watch(left,read)
+            self.assertFalse(poller.select(0))
+            poller.watch(left,read|write)
+            poller.watch(left,read|write)  # Partial write, still queued.
+            self.assertEqual(poller.select(0),{left:write})
+            poller.watch(left,read)
+            self.assertEqual(modify.call_count,2)
+            right.sendall(b"x")
+            self.assertEqual(poller.select(0),{left:read})
+            poller.watch(right,write)
+            poller.watch(right,0)
+            self.assertNotIn(right,backend.get_map())
+
     def test_newest_viewer_takes_over(self):
         # The old viewer never closes, as after sleep or a network drop.
         code=("import os,sys\n"
@@ -337,6 +432,31 @@ class RelayTest(unittest.TestCase):
             trace.append(((now-start)/1e9,control.rate,(free-now)/ms))
         return start+seconds*1_000_000_000,trace
 
+    def test_bitrate_in_flight(self):
+        class NoScan(deque):
+            def __iter__(self):
+                raise AssertionError("echo scanned outstanding records")
+
+        control=Bitrate()
+        control.sent=NoScan()
+        for i in range(4097):
+            control.record(2*i,i+1)
+        self.assertEqual(control.in_flight,sum(range(1,4097)))
+        for stamp in (0,0,11,12,8188,8193):
+            control.echo(stamp,300_000_000+stamp*100_000)
+            self.assertEqual(control.in_flight,sum(range(stamp//2+2,4097)))
+
+        # Exactly half the current bitrate takes the conservative cut.
+        for pending,expected in ((437500,42_000_000),(437501,13_600_000)):
+            control=Bitrate()
+            control.sent=NoScan()
+            control.base.append(0)
+            control.reset_window(0)
+            control.record(200_000_000,500000)
+            control.record(210_000_000,pending)
+            self.assertEqual(control.echo(200_000_000,250_000_000),expected)
+            self.assertEqual(control.in_flight,pending)
+
     def test_bitrate_follows_link(self):
         control=Bitrate()
         now,_=self.play(control,200,10,0)
@@ -389,6 +509,22 @@ class RelayTest(unittest.TestCase):
             control.record(stamp,2000)
             control.echo(stamp,stamp+70_000_000)
         self.assertGreater(control.rate,40_000_000)
+
+    def test_opus_reused_frame_matches_fresh_frames(self):
+        import av, random
+        rng=random.Random(42)
+        encoder=desktop.OpusEncoder()
+        reference=desktop.OpusEncoder()
+        original=encoder.frame
+        for i in range(200):
+            block=rng.randbytes(1920)
+            frame=av.AudioFrame(format="s16",layout="stereo",samples=480)
+            frame.sample_rate=48000
+            frame.pts=i*480
+            frame.planes[0].update(block)
+            expected=bytes(reference.codec.encode(frame)[0])
+            self.assertEqual(encoder.encode(block),expected)
+            self.assertIs(encoder.frame,original)
 
     def test_opus_audio_interleaving(self):
         import math, struct, av

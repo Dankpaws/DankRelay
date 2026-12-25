@@ -2,10 +2,12 @@
 import os
 import base64
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 import secrets
 import select
+import selectors
+from selectors import EVENT_READ, EVENT_WRITE
 import socket
 import struct
 import subprocess as sp
@@ -38,6 +40,7 @@ class Bitrate:
     def __init__(self, cap=None):
         self.top=max(self.FLOOR,min(self.MAX_CAP,cap or self.TOP))
         self.rate=self.top
+        self.in_flight=0
         self.sent=deque()  # (stamp, record bytes) still in flight
         self.base=deque(maxlen=120)  # quietest delay of each window, about 30 s
         self.window=None
@@ -65,6 +68,7 @@ class Bitrate:
     def record(self,stamp,size):
         if len(self.sent)<4096:
             self.sent.append((stamp,size))
+            self.in_flight+=size
 
     def reset_window(self,now):
         self.window=now
@@ -98,6 +102,7 @@ class Bitrate:
         size=0
         while self.sent and self.sent[0][0]<=stamp:
             mark,n=self.sent.popleft()
+            self.in_flight-=n
             size+=n
             if mark==stamp:
                 break
@@ -115,7 +120,7 @@ class Bitrate:
         low,rate=self.low,self.bytes*8_000_000_000/elapsed
         self.base.append(low)
         records=self.records
-        offered=rate+sum(n for _,n in self.sent)*8_000_000_000/elapsed
+        offered=rate+self.in_flight*8_000_000_000/elapsed
         self.reset_window(now)
         waiting=low-min(self.base)
         if now<self.hold:
@@ -175,9 +180,8 @@ class OpusEncoder:
     """Encode 10 ms stereo 48 kHz s16le PCM blocks into low-delay 128 kbps Opus."""
     def __init__(self):
         import av
-        import numpy as np
-        self._av = av
-        self._np = np
+        self.frame = av.AudioFrame(format="s16", layout="stereo", samples=480)
+        self.frame.sample_rate = 48000
         self.codec = av.CodecContext.create("libopus", "w")
         self.codec.sample_rate = 48000
         self.codec.layout = "stereo"
@@ -188,9 +192,8 @@ class OpusEncoder:
         self.pts = 0
 
     def encode(self, pcm_bytes):
-        samples = self._np.frombuffer(pcm_bytes, dtype=self._np.int16).reshape(1, 960)
-        frame = self._av.AudioFrame.from_ndarray(samples, format="s16", layout="stereo")
-        frame.sample_rate = 48000
+        frame = self.frame
+        frame.planes[0].update(pcm_bytes)
         frame.pts = self.pts
         self.pts += 480
         packets = self.codec.encode(frame)
@@ -220,12 +223,48 @@ def watch_clipboard(runtime):
         return None
 
 
+class _Selector:
+    """Keep registrations across wakeups, including partial writes."""
+    def __init__(self):
+        self.selector=selectors.DefaultSelector()
+        self.masks={}
+
+    def watch(self,file,mask):
+        previous=self.masks.get(file,0)
+        if mask==previous:
+            return
+        if not mask:
+            self.selector.unregister(file)
+            del self.masks[file]
+            return
+        if previous:
+            self.selector.modify(file,mask)
+        else:
+            try:
+                self.selector.register(file,mask)
+            except PermissionError:
+                # Linux epoll rejects regular files (e.g. redirected stdio).
+                self.selector.close()
+                self.selector=selectors.PollSelector()
+                for other,events in self.masks.items():
+                    self.selector.register(other,events)
+                self.selector.register(file,mask)
+        self.masks[file]=mask
+
+    def select(self,timeout):
+        return {key.fileobj:mask for key,mask in self.selector.select(timeout)}
+
+    def close(self):
+        self.selector.close()
+
+
 def relay(peer, control=0, output=1, high_water=1536*1024, check=None, audio=None, measure=False, opus=False, sink=None, ssh_watch=None, clipboard=None):
     mouse=PlasmaMouse(peer) if PLASMA else None
     queue=bytearray()  # Whole records, except what was already written.
     pad_box=[None]
     try:
-        return _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus,sink,ssh_watch,clipboard,pad_box)
+        with closing(_Selector()) as selector:
+            return _relay(selector,peer,control,output,high_water,check,audio,measure,mouse,queue,opus,sink,ssh_watch,clipboard,pad_box)
     except ConnectionError:
         # The desktop ended or another viewer took over. Tell this one not to
         # reconnect. Give up quickly if its own link is dead.
@@ -282,7 +321,7 @@ class PlasmaMouse:
         self.peer.sendall(line+b"\n")
 
 
-def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=False,sink=None,ssh_watch=None,clipboard=None,pad_box=None):
+def _relay(selector,peer,control,output,high_water,check,audio,measure,mouse,queue,opus=False,sink=None,ssh_watch=None,clipboard=None,pad_box=None):
     """Keep reading the desktop when the SSH writer stalls. Never split a record."""
     if not sink:
         os.set_blocking(output, False)
@@ -337,15 +376,20 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
     def tune(bps):
         if bps:
             peer.sendall(b"Q%d\n"%bps)
+    for file in (control,peer,sound,clip_fd,ssh_watch):
+        if file is not None:
+            selector.watch(file,EVENT_READ)
     while True:
-        readers=[control,peer]+([sound] if sound else [])+([clip_fd] if clip_fd else [])+([ssh_watch] if ssh_watch is not None else [])
-        r,w,_ = select.select(readers, [output] if (not sink and queue) else [], [], 0.05 if (sink and state=="drain") else None)
-        if ssh_watch is not None and ssh_watch in r:
+        if not sink:
+            selector.watch(output,EVENT_WRITE if queue else 0)
+        events=selector.select(.05 if sink and state=="drain" else None)
+        if ssh_watch is not None and ssh_watch in events:
             if not os.read(ssh_watch, 1024):
                 return
-        if clip_fd and clip_fd in r:
+        if clip_fd and clip_fd in events:
             chunk=os.read(clip_fd.fileno(), 65536)
             if not chunk:
+                selector.watch(clip_fd,0)
                 clip_fd=None
             else:
                 clip_buf.extend(chunk)
@@ -360,7 +404,7 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
                             emit_ctrl(cline + b"\n")
                 if len(clip_buf) > 360000:
                     clip_buf.clear()
-        if control in r:
+        if control in events:
             raw = os.read(control,4096)
             if not raw:
                 return
@@ -415,14 +459,15 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
                         peer.sendall(line+b"\n")
             if len(inputs)>350000:
                 raise ValueError("invalid input record")
-        if output in w:
+        if events.get(output,0)&EVENT_WRITE:
             try:
                 del queue[:os.write(output,queue)]
             except BlockingIOError:
                 pass
-        if sound and sound in r:
+        if sound and sound in events:
             chunk=os.read(sound.fileno(),16384)
             if not chunk:
+                selector.watch(sound,0)
                 sound=None
                 emit_ctrl(b"audio-off\n")
             pcm.extend(chunk)
@@ -449,7 +494,7 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
                 elif started:
                     stats[0]+=1
                 del pcm[:1920]
-        if peer in r:
+        if peer in events:
             raw = peer.recv(65536)
             if not raw:
                 raise ConnectionAbortedError
@@ -604,11 +649,11 @@ def bridge():
 
 
 def serve(listener, host, children):
-    with ExitStack() as viewer:
-        return _serve(listener,host,children,viewer)
+    with ExitStack() as viewer, closing(_Selector()) as selector:
+        return _serve(listener,host,children,viewer,selector)
 
 
-def _serve(listener,host,children,viewer):
+def _serve(listener,host,children,viewer,selector):
     # Drain even while disconnected; each new connection starts with a fresh IDR.
     os.set_blocking(host.stdin.fileno(), False)
     peer = None
@@ -625,13 +670,23 @@ def _serve(listener,host,children,viewer):
         # A bridge that died cannot undo its KWin pointer grab, and the next
         # one would then toggle it the wrong way.
         queue_host(b"\n"+(PlasmaMouse.toggle if PLASMA and grabbed else b"")+b"D\n")
-    while all(p.poll() is None for p in children):
-        readers = [listener] + ([peer] if peer else [])
-        if len(pending)<2*1024*1024:
-            readers.append(host.stdout)
-        writers = ([peer] if peer and pending else []) + ([host.stdin] if to_host else [])
-        r,w,_ = select.select(readers, writers, [], 1)
-        if host.stdin in w and to_host:
+    selector.watch(listener,EVENT_READ)
+    next_poll=0
+    while True:
+        now=time.monotonic()
+        if now>=next_poll:
+            if any(p.poll() is not None for p in children):
+                return
+            next_poll=now+.25
+        selector.watch(host.stdout,EVENT_READ if len(pending)<2*1024*1024 else 0)
+        selector.watch(host.stdin,EVENT_WRITE if to_host else 0)
+        if peer:
+            selector.watch(peer,EVENT_READ|EVENT_WRITE if pending else EVENT_READ)
+        events=selector.select(next_poll-now)
+        if not events:
+            next_poll=0
+            continue
+        if host.stdin in events:
             try:
                 written = os.write(host.stdin.fileno(), to_host)
                 del to_host[:written]
@@ -639,8 +694,10 @@ def _serve(listener,host,children,viewer):
                 pass
             except OSError:
                 break
-        if listener in r:
+        if listener in events:
             new,_ = listener.accept()
+            if peer:
+                selector.watch(peer,0)
             viewer.close()
             viewer.enter_context(new)
             if peer:
@@ -653,9 +710,11 @@ def _serve(listener,host,children,viewer):
             peer.setblocking(False)
             ready = False
             queue_host(b"S\n")
-        if host.stdout in r:
+        if host.stdout in events:
             chunk = os.read(host.stdout.fileno(),65536)
             if not chunk:
+                for child in children:
+                    child.poll()
                 break
             records.extend(chunk)
             while (end := records.find(b"\n")) >= 0:
@@ -673,7 +732,7 @@ def _serve(listener,host,children,viewer):
                     pending.extend(records[:count])
                 del records[:count]
         try:
-            if peer in r:
+            if events.get(peer,0)&EVENT_READ:
                 data = peer.recv(4096)
                 if not data:
                     raise ConnectionError()
@@ -684,11 +743,12 @@ def _serve(listener,host,children,viewer):
                 tail = seen[seen.rfind(PlasmaMouse.toggle)+len(PlasmaMouse.toggle):] \
                     if PlasmaMouse.toggle in seen else seen
                 tail = tail[1-len(PlasmaMouse.toggle):]
-            if peer in w:
+            if events.get(peer,0)&EVENT_WRITE:
                 del pending[:peer.send(pending)]
         except BlockingIOError:
             pass
         except ConnectionError:
+            selector.watch(peer,0)
             viewer.close()
             peer = None
             pending.clear()
