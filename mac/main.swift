@@ -799,6 +799,12 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         appMenu.addItem(.separator())
         let shortcuts = appMenu.addItem(withTitle:"Keyboard Shortcuts…",action:#selector(showShortcuts),keyEquivalent:"")
         shortcuts.target = self
+        let updates = UpdateManager.shared
+        let check = appMenu.addItem(withTitle: "Check for Updates…", action: #selector(UpdateManager.checkNow), keyEquivalent: "")
+        check.target = updates
+        let auto = appMenu.addItem(withTitle: "Automatically Check for Updates (12h)", action: #selector(UpdateManager.toggleAutomatic(_:)), keyEquivalent: "")
+        auto.target = updates
+        auto.state = updates.automatic ? .on : .off
         appMenu.addItem(withTitle: "About DankRelay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit DankRelay", action: #selector(NSApplication.terminate(_:)),
@@ -869,6 +875,12 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         barTop.isActive=true
         if interactive { installHub(in: root) }
         window.center()
+        if !testing && !latencyTest && !CommandLine.arguments.contains(where: {
+            ["--hud-test", "--latency-test", "--verify"].contains($0)
+        }) {
+            updates.host = { [weak self] in self?.hostField.stringValue ?? "" }
+            UpdateManager.shared.startSchedule()
+        }
         if CommandLine.arguments.contains("--hud-test") {
             hud.verify()
             if let item=appMenu.item(withTitle:"Show Performance Overlay") {
@@ -1185,7 +1197,9 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
 }
 
 signal(SIGPIPE,SIG_IGN)
-if CommandLine.arguments.contains("--tile-test") {
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--swap-update" {
+    UpdateManager.swapBundle(at: CommandLine.arguments[2])
+} else if CommandLine.arguments.contains("--tile-test") {
     do { try verify(stdin:true,tiles:true) } catch { print(error.localizedDescription); exit(1) }
 } else if CommandLine.arguments.contains("--replay-test") {
     do { try verify(stdin:true) } catch { print(error.localizedDescription); exit(1) }
