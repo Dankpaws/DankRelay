@@ -107,7 +107,7 @@ struct ConnectionDiagnostic {
                      "Try an SSH-only connection or open Diagnostics to check Linux services and recent errors.")
     }
 
-    @MainActor func present(in viewer: Viewer) {
+    func present(in viewer: Viewer) {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = explanation + (suggestedCommand.map { "\n\n" + $0 } ?? "")
@@ -297,7 +297,7 @@ final class DiagnosticsWindowController: NSWindowController {
         line("\nRecent session log (excluded from copy)\n" + (session.isEmpty ? "No SSH messages" : session))
         line("\nLinux self-check")
         refresh.title = "Checking…"
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let result: (HostReport?, String) = host.isEmpty ? (nil, "Enter an SSH host and run again.") : checkHost(host)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -364,10 +364,11 @@ extension Viewer {
         guard !latencyTest, !panelCheck, !testing else { return }
         if fallback { lastIssue = .fallback }
         health.update([], canvas: canvas, fallback: fallback)
+        let reportHistory = (currentHost?.desktopEnvironment ?? (plasma ? .plasma : .icewm)) == .plasma && !panelCheck && !latencyTest && !testing
         hud.report = { [weak self, weak canvas] fields in
             guard let self, let canvas else { return }
             self.health.update(fields, canvas: canvas, fallback: fallback)
-            if useHistory { self.screen.sendHistory(fields + [canvas.audio?.takeDrops() ?? 0]) }
+            if reportHistory { self.screen.sendHistory(fields + [canvas.audio?.takeDrops() ?? 0]) }
         }
     }
 

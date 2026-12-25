@@ -247,7 +247,7 @@ final class UpdateManager: NSObject {
                     let args = "apply --de \(self.de) --target-version \(release.version) --restart-if-idle"
                     let command = "export DR_UPDATE_REPO=\(self.repo); " +
                         "if test -f \(path); then python3 \(path) \(args); else python3 - \(args); fi"
-                    try self.ssh(remote, command, input: script, progress: progress)
+                    _ = try self.ssh(remote, command, input: script, progress: progress)
                 }
                 if let app = staged { try self.relaunch(app, work) }
                 DispatchQueue.main.async {
