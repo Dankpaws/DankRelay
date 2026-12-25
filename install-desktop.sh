@@ -3,22 +3,33 @@ set -eu
 dst="${DEST:-$HOME/.local/share/dankrelay/desktop1}"
 prefix="${PREFIX:-/usr}"
 ice="${ICE_PREFIX:-/usr}"
+copy_lib() {
+    local dir
+    for dir in "$1/lib64" "$1/lib" "$1/lib/$(cc -print-multiarch 2>/dev/null || true)"; do
+        if [[ -f "$dir/$2" ]]; then
+            cp -L "$dir/$2" "$dst/lib64/"
+            return
+        fi
+    done
+    echo "Missing $2 under $1" >&2
+    return 1
+}
 if [[ ${1:-} == --plasma ]]; then
     dst="${DEST:-$HOME/.local/share/dankrelay/plasma1}"
     mkdir -p "$dst/lib64"
     install -m755 terminal plasma-session "$dst/"
     cp desktop.py quic_host.py gamepad_host.py audio_host.py history.py latency.py plasma-probe.py panel_check.py LICENSE "$dst/"
     for lib in libwlroots-0.20.so libseat.so.1 libliftoff.so.0 libxcb-errors.so.0; do
-        cp -L "$prefix/lib64/$lib" "$dst/lib64/"
+        copy_lib "$prefix" "$lib"
     done
     exit 0
 fi
 mkdir -p "$dst/lib64" "$dst/ice"
 cp terminal desktop.py quic_host.py gamepad_host.py input_test.py LICENSE "$prefix/bin/alacritty" "$ice/bin/icewm" "$dst/"
 for lib in libwlroots-0.20.so libseat.so.1 libliftoff.so.0 libxcb-errors.so.0; do
-    cp -L "$prefix/lib64/$lib" "$dst/lib64/"
+    copy_lib "$prefix" "$lib"
 done
-cp -L "$ice/lib64/libImlib2.so.1" "$dst/lib64/"
+copy_lib "$ice" libImlib2.so.1
 cp -r "$ice/share/icewm/themes" "$ice/share/icewm/icons" "$dst/ice/"
 echo 'Theme="default/default.theme"' > "$dst/ice/theme"
 cat > "$dst/ice/menu" <<EOF
