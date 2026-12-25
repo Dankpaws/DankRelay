@@ -14,7 +14,8 @@ static struct gbm_device *dev;
 static int node;
 static GLuint texture,fbo,staged;
 static GLuint diff_program,bounds,snapshot,snapshot_fbo,staged_fbo,audit_readback;
-static int stage_w,stage_h;
+static GLuint bounds_transfer,*mapped_bounds;
+static int stage_w,stage_h,snapshot_current;
 static int audit;
 const char *render_node_path(void) {
     static char path[128];
@@ -70,6 +71,7 @@ static int usable(int ok,const char *what) {
 }
 int import_window(int fd,int width,int height,uint32_t format,uint32_t offset,
                    uint32_t stride,uint64_t modifier) {
+    snapshot_current=0;
     glDeleteFramebuffers(1,&fbo);
     glDeleteTextures(1,&texture);
     fbo=texture=0;
@@ -131,6 +133,7 @@ static void audit_frame(void) {
         edges[0],dark[0]*100/(32*W),edges[1],dark[1]*100/(32*W));
 }
 void display_resize(int width,int height) {
+    snapshot_current=0;
     (void)width; (void)height;
     glDeleteFramebuffers(1,&audit_readback);
     glDeleteFramebuffers(1,&staged_fbo);
@@ -149,10 +152,17 @@ GLuint stage_window(int width,int height) {
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
         stage_w=CUR_W; stage_h=CUR_H;
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
-    glBindTexture(GL_TEXTURE_2D,staged);
-    if(width!=CUR_W || height!=CUR_H) glClearTexImage(staged,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
-    glCopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,width,height);
+    // Keep the texture registered with NVENC and avoid rereading the producer.
+    int reuse=snapshot_current && width==CUR_W && height==CUR_H;
+    snapshot_current=0;
+    if(reuse) {
+        glCopyImageSubData(snapshot,GL_TEXTURE_2D,0,0,0,0,staged,GL_TEXTURE_2D,0,0,0,0,width,height,1);
+    } else {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
+        glBindTexture(GL_TEXTURE_2D,staged);
+        if(width!=CUR_W || height!=CUR_H) glClearTexImage(staged,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glCopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,width,height);
+    }
     glFinish();
     if(audit && width==W && height==H && CUR_W==W && CUR_H==H) audit_frame();
     int error=glGetError();
@@ -174,31 +184,66 @@ int read_staged(void) {
     return usable(glGetError()==GL_NO_ERROR,"staged read");
 }
 int stage_tile(int x,int y,int w,int h) {
+    snapshot_current=0;
     if(!staged) return 0;
     glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
     glBindTexture(GL_TEXTURE_2D,staged);
     glCopyTexSubImage2D(GL_TEXTURE_2D,0,x,y,x,y,w,h);
     return read_staged();
 }
+
+static int has_buffer_storage(void) {
+    GLint major,minor,n;
+    glGetIntegerv(GL_MAJOR_VERSION,&major);
+    glGetIntegerv(GL_MINOR_VERSION,&minor);
+    if(major>4 || (major==4 && minor>=4)) return 1;
+    glGetIntegerv(GL_NUM_EXTENSIONS,&n);
+    for(int i=0;i<n;i++)
+        if(!strcmp((const char *)glGetStringi(GL_EXTENSIONS,i),"GL_ARB_buffer_storage")) return 1;
+    return 0;
+}
+
 // On sparse commits KWin can report full output damage. Compare the exact
 // snapshot we will read against the previous staged (pre-encode) image.
 // One changed flag per 16x16 block; the bounds readback is four integers.
 static int init_diff(void) {
+    // Probe two rows first. Issue the remaining fetches together so unchanged
+    // blocks don't pay for a dependent branch after every texture lookup.
     const char *source=
         "#version 430\n"
-        "layout(local_size_x=16,local_size_y=16) in;\n"
+        "#if defined(GL_KHR_shader_subgroup_vote) && defined(GL_KHR_shader_subgroup_basic)\n"
+        "#extension GL_KHR_shader_subgroup_basic : enable\n"
+        "#extension GL_KHR_shader_subgroup_vote : enable\n"
+        "#define VOTE 1\n"
+        "#else\n"
+        "shared uint flags[32];\n"
+        "#endif\n"
+        "layout(local_size_x=16,local_size_y=2) in;\n"
         "layout(binding=0) uniform sampler2D a;\n"
         "layout(binding=1) uniform sampler2D b;\n"
         "layout(std430,binding=0) buffer Bounds { uint l,t,r,d; };\n"
-        "shared uint dirty;\n"
+        "bool differs(ivec2 p){ return any(notEqual(texelFetch(a,p,0).rgb,texelFetch(b,p,0).rgb)); }\n"
         "void main(){\n"
-        " if(gl_LocalInvocationIndex==0) dirty=0u; barrier();\n"
-        " ivec2 p=ivec2(gl_GlobalInvocationID.xy);\n"
-        " if(any(notEqual(texelFetch(a,p,0).rgb,texelFetch(b,p,0).rgb)))"
-        " atomicOr(dirty,1u);\n"
-        " barrier();\n"
-        " if(gl_LocalInvocationIndex==0 && dirty!=0u){\n"
-        "  uvec2 q=gl_WorkGroupID.xy*16u;\n"
+        " uvec2 q=gl_WorkGroupID.xy*16u;\n"
+        " ivec2 p=ivec2(q+gl_LocalInvocationID.xy);\n"
+        " bool dirty=differs(p);\n"
+        "#ifdef VOTE\n"
+        " dirty=subgroupAny(dirty);\n"
+        "#endif\n"
+        " if(!dirty){\n"
+        "  uint changed=0u;\n"
+        "  for(int i=1;i<8;i++) changed|=uint(differs(p+ivec2(0,2*i)));\n"
+        "  dirty=changed!=0u;\n"
+        " }\n"
+        "#ifdef VOTE\n"
+        " dirty=subgroupAny(dirty);\n"
+        " if(!subgroupElect()) return;\n"
+        "#else\n"
+        " flags[gl_LocalInvocationIndex]=uint(dirty); barrier();\n"
+        " if(gl_LocalInvocationIndex!=0u) return;\n"
+        " for(int i=1;i<32 && !dirty;i++) dirty=flags[i]!=0u;\n"
+        "#endif\n"
+        " if(dirty){\n"
         "  atomicMin(l,q.x); atomicMin(t,q.y); atomicMax(r,q.x+16u); atomicMax(d,q.y+16u);\n"
         " }}\n";
     diff_program=glCreateShaderProgramv(GL_COMPUTE_SHADER,1,&source);
@@ -206,6 +251,25 @@ static int init_diff(void) {
     glGetProgramiv(diff_program,GL_LINK_STATUS,&ok);
     if(!ok) return 0;
     glGenBuffers(1,&bounds);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER,bounds);
+    GLsizeiptr size=4*sizeof(GLuint);
+    int storage=has_buffer_storage();
+    if(storage) glBufferStorage(GL_SHADER_STORAGE_BUFFER,size,NULL,GL_DYNAMIC_STORAGE_BIT);
+    else glBufferData(GL_SHADER_STORAGE_BUFFER,size,NULL,GL_DYNAMIC_COPY);
+    if(glGetError()!=GL_NO_ERROR) return 0;
+    // Keep contended shader atomics in GPU memory, off the coherent mapping.
+    if(storage) {
+        GLbitfield flags=GL_MAP_READ_BIT|GL_MAP_WRITE_BIT|GL_MAP_PERSISTENT_BIT|GL_MAP_COHERENT_BIT;
+        glGenBuffers(1,&bounds_transfer);
+        glBindBuffer(GL_COPY_WRITE_BUFFER,bounds_transfer);
+        glBufferStorage(GL_COPY_WRITE_BUFFER,size,NULL,flags);
+        mapped_bounds=glMapBufferRange(GL_COPY_WRITE_BUFFER,0,size,flags);
+        if(!mapped_bounds) {
+            glGetError();
+            glDeleteBuffers(1,&bounds_transfer);
+            bounds_transfer=0;
+        }
+    }
     return glGetError()==GL_NO_ERROR;
 }
 
@@ -225,6 +289,7 @@ static int ensure_snapshot(void) {
 
 int sparse_damage(int *x,int *y,int *w,int *h) {
     static int enabled=-1;
+    snapshot_current=0;
     if((CUR_W&15) || (CUR_H&15)) return 0;
     if(enabled<0) enabled=init_diff();
     if(!enabled || !ensure_snapshot()) return 0;
@@ -235,18 +300,38 @@ int sparse_damage(int *x,int *y,int *w,int *h) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D,staged);
     glActiveTexture(GL_TEXTURE0);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER,bounds);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof box,box,GL_STREAM_READ);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,bounds);
+    if(mapped_bounds) {
+        memcpy(mapped_bounds,box,sizeof box);
+        glBindBuffer(GL_COPY_WRITE_BUFFER,bounds_transfer);
+        glCopyBufferSubData(GL_COPY_WRITE_BUFFER,GL_SHADER_STORAGE_BUFFER,0,0,sizeof box);
+    } else glBufferSubData(GL_SHADER_STORAGE_BUFFER,0,sizeof box,box);
     glUseProgram(diff_program);
     glDispatchCompute(CUR_W/16,CUR_H/16,1);
-    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,0,sizeof box,box);
     glUseProgram(0);
-    if(glGetError()!=GL_NO_ERROR) { enabled=0; return 0; }
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    if(mapped_bounds) {
+        glCopyBufferSubData(GL_SHADER_STORAGE_BUFFER,GL_COPY_WRITE_BUFFER,0,0,sizeof box);
+        glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+        GLsync fence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
+        GLenum result=GL_WAIT_FAILED;
+        if(fence) {
+            result=glClientWaitSync(fence,GL_SYNC_FLUSH_COMMANDS_BIT,GL_TIMEOUT_IGNORED);
+            glDeleteSync(fence);
+        }
+        if(result==GL_ALREADY_SIGNALED || result==GL_CONDITION_SATISFIED)
+            memcpy(box,mapped_bounds,sizeof box);
+        else enabled=0;
+    } else {
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,0,sizeof box,box);
+    }
+    if(glGetError()!=GL_NO_ERROR || !enabled) { enabled=0; return 0; }
     if(!box[2]) { *w=*h=0; return 1; }
-    if(box[2]>(GLuint)CUR_W || box[3]>(GLuint)CUR_H || box[0]>=box[2] || box[1]>=box[3] ||
-       (box[2]-box[0])*(box[3]-box[1])>65536) return 0;
+    if(box[2]>(GLuint)CUR_W || box[3]>(GLuint)CUR_H || box[0]>=box[2] || box[1]>=box[3]) return 0;
+    if((box[2]-box[0])*(box[3]-box[1])>65536) {
+        snapshot_current=1;
+        return 0;
+    }
     *x=box[0]; *y=box[1]; *w=box[2]-box[0]; *h=box[3]-box[1];
     glBindFramebuffer(GL_READ_FRAMEBUFFER,snapshot_fbo);
     glBindTexture(GL_TEXTURE_2D,staged);
@@ -256,6 +341,12 @@ int sparse_damage(int *x,int *y,int *w,int *h) {
 
 void graphics_finish(void) {
     if(diff_program) glDeleteProgram(diff_program);
+    if(mapped_bounds) {
+        glBindBuffer(GL_COPY_WRITE_BUFFER,bounds_transfer);
+        glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+        mapped_bounds=NULL;
+    }
+    glDeleteBuffers(1,&bounds_transfer);
     glDeleteBuffers(1,&bounds);
     glDeleteFramebuffers(1,&audit_readback);
     glDeleteFramebuffers(1,&staged_fbo);
