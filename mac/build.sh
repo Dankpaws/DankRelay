@@ -9,7 +9,7 @@ if [ "${1:-}" = --plasma ]; then
 fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp ../LICENSE "$app/Contents/Resources/LICENSE"
-xcrun swiftc $flags -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift main.swift -o "$app/Contents/MacOS/DankRelay"
+xcrun swiftc $flags -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift AutoTune.swift main.swift -o "$app/Contents/MacOS/DankRelay"
 if [ -f make-icon.swift ]; then
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dr-icon.XXXXXX")
     trap 'rm -rf "$tmpdir"' EXIT

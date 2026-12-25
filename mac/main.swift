@@ -498,18 +498,21 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         }
     }
     var fastFullScreen = UserDefaults.standard.object(forKey:"FastFullScreen") as? Bool ?? false
+    let autoTune = AutoTuneManager()
     var preferAV1 = CommandLine.arguments.contains("--av1") ||
         (UserDefaults.standard.object(forKey:"PreferAV1") as? Bool ?? false)
     var preferQUIC = !CommandLine.arguments.contains("--ssh") &&
         (CommandLine.arguments.contains("--quic") ||
          (UserDefaults.standard.object(forKey:"PreferQUIC") as? Bool ?? true))
     @objc func toggleAV1(_ item:NSMenuItem) {
+        useCustomSettings()
         preferAV1.toggle()
         UserDefaults.standard.set(preferAV1,forKey:"PreferAV1")
         item.state=preferAV1 ? .on : .off
         screen.sendCodec(preferAV1)
     }
     @objc func toggleQUIC(_ item:NSMenuItem) {
+        useCustomSettings()
         preferQUIC.toggle()
         UserDefaults.standard.set(preferQUIC,forKey:"PreferQUIC")
         item.state=preferQUIC ? .on : .off
@@ -543,6 +546,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     @objc func selectBitrate(_ item: NSMenuItem) {
         let mbps = item.tag
         guard [15, 30, 60, 100].contains(mbps) else { return }
+        useCustomSettings()
         maxBitrateMbps = mbps
         UserDefaults.standard.set(mbps, forKey: "MaxBitrateMbps")
         for m in bitrateItems { m.state = (m === item) ? .on : .off }
@@ -550,6 +554,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     }
     @objc func selectResolution(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, let mode = ResolutionMode(rawValue: raw) else { return }
+        useCustomSettings()
         resolutionMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: "ResolutionMode")
         for m in resolutionItems { m.state = (m === item) ? .on : .off }
@@ -595,6 +600,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         let quicItem=appMenu.addItem(withTitle:"Use QUIC Transport",action:#selector(toggleQUIC(_:)),keyEquivalent:"")
         quicItem.target=self
         quicItem.state=preferQUIC ? .on : .off
+        installAutoMenu(appMenu, av1Item, quicItem)
         let resMenu = NSMenu(title: "Resolution")
         for (title, mode) in [
             ("Match Display (Auto)", ResolutionMode.auto),
@@ -905,13 +911,23 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         failures=0
         connect()
     }
-    func connect() {
+    func connect(afterProbe: Bool = false) {
         connectedAt=0
         let rawHost = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let remoteHost = rawHost.isEmpty ? defaultRemoteHost : rawHost
         guard !remoteHost.isEmpty else {
             status.stringValue = "Enter an SSH host (e.g. user@linux-host)"
             return
+        }
+        if autoTune.settings.autoMode && !testing && !latencyTest && !panelCheck {
+            if let profile = cachedProfile(remoteHost) {
+                applyProfile(profile)
+            } else if !afterProbe && failures == 0 {
+                runProbe(remoteHost, automatic: true)
+                return
+            } else {
+                applyProfile(.fallback)
+            }
         }
         UserDefaults.standard.set(remoteHost, forKey: "RemoteHost")
         var recents = (UserDefaults.standard.stringArray(forKey: "RecentHosts") ?? []).filter { $0 != remoteHost }

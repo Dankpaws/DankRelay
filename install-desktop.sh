@@ -7,14 +7,14 @@ if [[ ${1:-} == --plasma ]]; then
     dst="${DEST:-$HOME/.local/share/dankrelay/plasma1}"
     mkdir -p "$dst/lib64"
     install -m755 terminal plasma-session "$dst/"
-    cp desktop.py quic_host.py gamepad_host.py audio_host.py history.py latency.py plasma-probe.py panel_check.py LICENSE "$dst/"
+    cp desktop.py probe_link.py quic_host.py gamepad_host.py audio_host.py history.py latency.py plasma-probe.py panel_check.py LICENSE "$dst/"
     for lib in libwlroots-0.20.so libseat.so.1 libliftoff.so.0 libxcb-errors.so.0; do
         cp -L "$prefix/lib64/$lib" "$dst/lib64/"
     done
     exit 0
 fi
 mkdir -p "$dst/lib64" "$dst/ice"
-cp terminal desktop.py quic_host.py gamepad_host.py input_test.py LICENSE "$prefix/bin/alacritty" "$ice/bin/icewm" "$dst/"
+cp terminal desktop.py probe_link.py quic_host.py gamepad_host.py input_test.py LICENSE "$prefix/bin/alacritty" "$ice/bin/icewm" "$dst/"
 for lib in libwlroots-0.20.so libseat.so.1 libliftoff.so.0 libxcb-errors.so.0; do
     cp -L "$prefix/lib64/$lib" "$dst/lib64/"
 done
