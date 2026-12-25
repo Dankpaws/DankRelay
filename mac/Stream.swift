@@ -186,7 +186,10 @@ final class Decoder {
     private var codec: String?
     private var decWidth = 0, decHeight = 0
     private(set) var bitDepth = 8
-    deinit { if let session { VTDecompressionSessionInvalidate(session) } }
+    deinit {
+        if let session { VTDecompressionSessionInvalidate(session) }
+        sampleBuf?.deallocate()
+    }
 
     private func openSession(_ format: CMVideoFormatDescription, width: Int, height: Int) throws {
         guard CMVideoFormatDescriptionGetDimensions(format).width == width,
@@ -231,26 +234,19 @@ final class Decoder {
         try openSession(format, width: width, height: height)
     }
 
-    // Decode is synchronous. Pack directly into one contiguous block and
-    // describe only its populated prefix in the single-sample size table.
-    private var block: CMBlockBuffer?
+    // Decode is synchronous. Pack directly into reusable backing memory and wrap
+    // only the exact populated prefix in a zero-copy CMBlockBuffer.
+    private var sampleBuf: UnsafeMutableRawPointer?
+    private var sampleCap = 0
     private func sampleStorage(_ size: Int) throws -> UnsafeMutableRawBufferPointer {
         guard size > 0 else { throw Failure("Empty sample") }
-        let capacity = block.map { CMBlockBufferGetDataLength($0) } ?? 0
-        if size > capacity {
-            var next: CMBlockBuffer?
-            try check(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil,
-                blockLength: size, blockAllocator: nil, customBlockSource: nil,
-                offsetToData: 0, dataLength: size, flags: kCMBlockBufferAssureMemoryNowFlag,
-                blockBufferOut: &next))
-            block = next
+        if size > sampleCap {
+            sampleBuf?.deallocate()
+            sampleBuf = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+            sampleCap = size
         }
-        guard let block else { throw Failure("No sample storage") }
-        var data: UnsafeMutablePointer<CChar>?
-        try check(CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
-            totalLengthOut: nil, dataPointerOut: &data))
-        guard let data else { throw Failure("No sample bytes") }
-        return UnsafeMutableRawBufferPointer(start: data, count: size)
+        guard let sampleBuf else { throw Failure("No sample storage") }
+        return UnsafeMutableRawBufferPointer(start: sampleBuf, count: size)
     }
 
     func decode(_ kind: String, width: Int, height: Int, _ bytes: [UInt8]) throws -> CVPixelBuffer {
@@ -282,7 +278,12 @@ final class Decoder {
                 offset += nal.count
             }
         }
-        guard let session, let format, let block else { throw Failure("No video decoder") }
+        guard let session, let format, let sampleBuf, sampleSize > 0 else { throw Failure("No video decoder") }
+        var block: CMBlockBuffer?
+        try check(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: sampleBuf,
+            blockLength: sampleSize, blockAllocator: kCFAllocatorNull, customBlockSource: nil,
+            offsetToData: 0, dataLength: sampleSize, flags: 0, blockBufferOut: &block))
+        guard let block else { throw Failure("Invalid sample") }
         var buffer: CMSampleBuffer?
         try check(CMSampleBufferCreateReady(allocator: nil, dataBuffer: block,
             formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 0,
