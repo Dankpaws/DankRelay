@@ -30,6 +30,7 @@ static uint32_t preset_vbv,preset_delay;
 static unsigned bitrate=60000000;
 static int use_av1;
 #ifdef APP_TEST
+#include <zlib.h>
 int out_w=W, out_h=H;
 static int reference;  // The staged image matches what the viewer was sent.
 #endif
@@ -41,7 +42,16 @@ static void rate_params(void) {
     rc->vbvBufferSize=(uint64_t)preset_vbv*bitrate/60000000;
     rc->vbvInitialDelay=(uint64_t)preset_delay*bitrate/60000000;
 }
-static void close_encoder(void);
+// Tear down whatever exists; a failed encoder may reject any of these calls.
+static void close_encoder(void) {
+    if(enc) {
+        if(mapped) api.nvEncUnmapInputResource(enc,mapped);
+        if(resource) api.nvEncUnregisterResource(enc,resource);
+        if(bitstream) api.nvEncDestroyBitstreamBuffer(enc,bitstream);
+        api.nvEncDestroyEncoder(enc);
+    }
+    enc=resource=bitstream=mapped=NULL;
+}
 static int open_encoder_once(void) {
     api.version=NV_ENCODE_API_FUNCTION_LIST_VER;
     TRY(NvEncodeAPICreateInstance(&api));
@@ -263,22 +273,51 @@ static void done(struct wl_listener *l,void *data) {wl_display_terminate(display
 extern int scene(int,int);
 extern int gpu_scene(int,int,int);
 #ifdef APP_TEST
+static z_stream zs;
+static int tile_zlib;
+static unsigned char *compressed;
+static size_t capacity;
+
+static void init_tile_zlib(void) {
+    const char *setting=getenv("DR_TILE_ZLIB");
+    tile_zlib=(!setting || strcmp(setting,"0")) && deflateInit(&zs,1)==Z_OK;
+}
+static void finish_tile_zlib(void) {
+    if(tile_zlib) deflateEnd(&zs);
+    free(compressed);
+    compressed=NULL;
+    capacity=0;
+    tile_zlib=0;
+}
+static void record_tile(const void *bytes,size_t size) {
+    if(tile_zlib && size>=4096 && deflateReset(&zs)==Z_OK) {
+        // Each tile is an independent stream. Output as large as the input
+        // is discarded, so we never need more than the raw tile size.
+        if(size>capacity) {
+            unsigned char *buf=realloc(compressed,size);
+            if(!buf) goto raw;
+            compressed=buf;
+            capacity=size;
+        }
+        zs.next_in=(Bytef *)bytes;
+        zs.avail_in=size;
+        zs.next_out=compressed;
+        zs.avail_out=size;
+        if(deflate(&zs,Z_FINISH)==Z_STREAM_END && zs.total_out<size) {
+            record('Z',compressed,zs.total_out);
+            return;
+        }
+    }
+raw:
+    record('T',bytes,size);
+}
+
 extern int run_app(struct wl_display *);
 extern int input_locked(void);
 void reset_stream(void) {
     sequence=0;
     puts("reset");
     fflush(stdout);
-}
-// Tear down whatever exists; a failed encoder may reject any of these calls.
-static void close_encoder(void) {
-    if(enc) {
-        if(mapped) api.nvEncUnmapInputResource(enc,mapped);
-        if(resource) api.nvEncUnregisterResource(enc,resource);
-        if(bitstream) api.nvEncDestroyBitstreamBuffer(enc,bitstream);
-        api.nvEncDestroyEncoder(enc);
-    }
-    enc=resource=bitstream=mapped=NULL;
 }
 void set_bitrate(unsigned bps) {
     if(bps<2000000 || bps>100000000 || bps==bitrate) return;
@@ -394,7 +433,7 @@ static int send_staged(int left,int top,int width,int height) {
     x=left;y=top;w=width;h=height;
     unsigned char *tile=read_staged() ? read_tile() : NULL;
     if(!tile) return 0;
-    record('T',tile,(size_t)w*h*4);
+    record_tile(tile,(size_t)w*h*4);
     sequence++;
     if(fflush(stdout)) exit(1);
     return 1;
@@ -471,7 +510,7 @@ int app_frame(int width,int height,int left,int top,int right,int bottom) {
         if(busy) tile=NULL;
     }
     if(tile) {
-        record('T',tile,(size_t)w*h*4);
+        record_tile(tile,(size_t)w*h*4);
     } else {
         x=y=0;w=CUR_W;h=CUR_H;
         reference=owed_w=want=0;
@@ -540,7 +579,7 @@ static int settle_piece(void) {
     h=rows;
     size_t raw=(size_t)w*h*4;
     if(cost>raw) cost=raw;
-    record('T',tile,(size_t)w*h*4);
+    record_tile(tile,raw);
     sequence++;
     if(fflush(stdout)) exit(1);
     lossy_row+=h;
@@ -588,7 +627,9 @@ int main(void) {
     graphics_init();
     setup(NULL,0);
     display=wl_display_create();
+    init_tile_zlib();
     int rc=run_app(display);
+    finish_tile_zlib();
     wl_display_destroy_clients(display);
     wl_display_destroy(display);
     free(scratch);

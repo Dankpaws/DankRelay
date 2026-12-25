@@ -133,6 +133,8 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(line.split()[1], b"Z")
         self.assertEqual(int(line.split()[-1]),len(encoded))
         self.assertEqual(zlib.decompress(encoded),pixels)
+        with patch("desktop.zlib.compress", side_effect=AssertionError):
+            self.assertEqual(pack_record(line,encoded),line+b"\n"+encoded)
         raw = os.urandom(len(pixels))
         self.assertEqual(pack_record(header,raw),header+b"\n"+raw)
 

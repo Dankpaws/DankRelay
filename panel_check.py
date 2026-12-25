@@ -4,6 +4,7 @@ import os
 import queue
 import threading
 import time
+import zlib
 
 
 class PanelCheck:
@@ -88,6 +89,8 @@ class PanelCheck:
                     else:
                         x,y,w,h=map(int,(x,y,w,h))
                         if y+h>1408:
+                            if kind==b"Z":
+                                data=zlib.decompress(data)
                             b,g,r,_=np.frombuffer(data,np.uint8).reshape(h,w,4)[max(0,1408-y):].astype(np.int32).transpose(2,0,1)
                             strip[max(0,y-1408):y+h-1408,x:x+w]=16+((47*r+157*g+16*b)>>8)
                     edges=int((np.abs(np.diff(strip,axis=1))>38).sum())

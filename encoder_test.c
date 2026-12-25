@@ -43,7 +43,7 @@ static int locked,stage_ok=1,from_staged,sparse_on,reads;
 static size_t read_bytes;
 static uint32_t client[W*H],staged[W*H],viewer[W*H];
 static FILE *in;
-static struct { char kind; int x,y,w,h; size_t size; } got;
+static struct { char kind,wire; int x,y,w,h; size_t size; } got;
 static int records;
 struct gbm_device *graphics_init(void) { return NULL; }
 void graphics_finish(void) {}
@@ -94,10 +94,23 @@ static void view(void) {
         assert(sscanf(line,"%d %c %d %d %d %d %zu",&seq,&got.kind,&got.x,&got.y,&got.w,&got.h,&got.size)==7);
         assert(seq==next++);
         records++;
-        if(got.kind=='T') {
+        got.wire=got.kind;
+        if(got.kind=='T' || got.kind=='Z') {
             assert(seq>0 && got.x>=0 && got.y>=0 && got.w>0 && got.h>0 && got.x+got.w<=CUR_W &&
-                   got.y+got.h<=CUR_H && got.w*got.h<=CUR_W*CUR_H/16 && got.size==(size_t)got.w*got.h*4);
-            for(int j=0;j<got.h;j++) assert(fread(viewer+(got.y+j)*CUR_W+got.x,4,got.w,in)==(size_t)got.w);
+                   got.y+got.h<=CUR_H && got.w*got.h<=CUR_W*CUR_H/16);
+            size_t raw=(size_t)got.w*got.h*4;
+            static unsigned char data[W*H/4],decoded[W*H/4];
+            assert(got.size<=raw && fread(data,1,got.size,in)==got.size);
+            if(got.kind=='Z') {
+                uLongf len=raw;
+                assert(raw>=4096 && got.size<raw);
+                assert(uncompress(decoded,&len,data,got.size)==Z_OK && len==raw);
+                got.kind='T';
+                got.size=raw;
+            }
+            assert(got.size==raw);
+            const unsigned char *pixels=got.wire=='Z' ? decoded : data;
+            for(int j=0;j<got.h;j++) memcpy(viewer+(got.y+j)*CUR_W+got.x,pixels+j*got.w*4,got.w*4);
         } else {
             char base[4];
             assert(!got.x && !got.y && got.w==CUR_W && got.h==CUR_H && fread(base,1,4,in)==4);
@@ -399,6 +412,38 @@ static void fuzz_test(void) {
     fprintf(stderr,"Random edits: 4000 steps, %d finished cleanups, no stale pixels\n",cleaned);
 }
 
+static void check_tile(const uint32_t *tile,int width,int height,char kind) {
+    x=y=0; w=width; h=height;
+    record_tile(tile,w*h*4);
+    sequence++;
+    view();
+    assert(got.wire==kind && got.w==w && got.h==h);
+    for(int j=0;j<h;j++) assert(!memcmp(viewer+j*CUR_W,tile+j*w,w*4));
+}
+
+static void tile_test(void) {
+    uint32_t tile[64*64]={0};
+    setenv("DR_TILE_ZLIB","0",1);
+    init_tile_zlib();
+    check_tile(tile,64,64,'T');
+    finish_tile_zlib();
+
+    unsetenv("DR_TILE_ZLIB");
+    init_tile_zlib();
+    check_tile(tile,32,31,'T');
+    check_tile(tile,32,32,'Z');
+    check_tile(tile,64,64,'Z');
+    // Use all four bytes per pixel to avoid a compressible alpha channel.
+    uint32_t v=1;
+    for(int j=0;j<64*64;j++) {
+        v=v*1664525+1013904223;
+        tile[j]=v;
+    }
+    check_tile(tile,64,64,'T');
+    memset(tile,0x55,sizeof tile);
+    check_tile(tile,64,64,'Z');
+}
+
 int main(void) {
     char path[]="/tmp/dr-encoder.XXXXXX";
     int fd=mkstemp(path);
@@ -442,6 +487,7 @@ int main(void) {
     fprintf(stderr,"Encoder recovery, bitrate and codec changes passed\n");
     fail_at=0;
     view();
+    tile_test();
     set_bitrate(60000000);
     settle_test();
     through_test();
@@ -449,4 +495,5 @@ int main(void) {
     busy_test();
     fuzz_test();
     free(scratch);
+    finish_tile_zlib();
 }
