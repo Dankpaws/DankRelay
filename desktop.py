@@ -143,15 +143,68 @@ class Bitrate:
         return None
 
 
-def pack_record(header, payload):
-    fields = header.split()
-    if fields[1] == b"T" and len(payload) >= 4096:
+_READ_SIZE = 256 * 1024
+_SILENCE_1920 = bytes(1920)
+
+
+def _tune_socket(peer):
+    for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            peer.setsockopt(socket.SOL_SOCKET, option, 2 * 1024 * 1024)
+        except OSError:
+            pass
+
+
+class _Buffer:
+    """Count only unread bytes for backpressure, including during final flush."""
+    def __init__(self):
+        self.data = bytearray()
+        self.pos = 0
+
+    def __len__(self):
+        return len(self.data) - self.pos
+
+    def extend(self, data):
+        self.data.extend(data)
+
+    def clear(self):
+        self.data.clear()
+        self.pos = 0
+
+    def consume(self, count):
+        self.pos += count
+        if self.pos == len(self.data):
+            self.clear()
+        elif self.pos >= _READ_SIZE and self.pos * 2 >= len(self.data):
+            # Move at most as many bytes as we consumed since the last compaction.
+            del self.data[:self.pos]
+            self.pos = 0
+
+    def lines(self):
+        while (end := self.data.find(b"\n", self.pos)) >= 0:
+            line = bytes(self.data[self.pos:end])
+            self.consume(end + 1 - self.pos)
+            yield line
+
+    def write(self, fd):
+        with memoryview(self.data)[self.pos:] as unread:
+            written = os.write(fd, unread)
+        self.consume(written)
+
+
+def _record_parts(header, payload):
+    if len(payload) >= 4096 and (fields := header.split())[1] == b"T":
         compressed = zlib.compress(payload, 1)
         if len(compressed) < len(payload):
             fields[1] = b"Z"
             fields[-1] = str(len(compressed)).encode()
-            return b" ".join(fields) + b"\n" + compressed
-    return header + b"\n" + payload
+            return b" ".join(fields), compressed
+    return header, payload
+
+
+def pack_record(header, payload):
+    header, payload = _record_parts(header, payload)
+    return b"".join((header, b"\n", payload))
 
 
 def copy_text(encoded, runtime):
@@ -175,9 +228,7 @@ class OpusEncoder:
     """Encode 10 ms stereo 48 kHz s16le PCM blocks into low-delay 128 kbps Opus."""
     def __init__(self):
         import av
-        import numpy as np
         self._av = av
-        self._np = np
         self.codec = av.CodecContext.create("libopus", "w")
         self.codec.sample_rate = 48000
         self.codec.layout = "stereo"
@@ -188,8 +239,8 @@ class OpusEncoder:
         self.pts = 0
 
     def encode(self, pcm_bytes):
-        samples = self._np.frombuffer(pcm_bytes, dtype=self._np.int16).reshape(1, 960)
-        frame = self._av.AudioFrame.from_ndarray(samples, format="s16", layout="stereo")
+        frame = self._av.AudioFrame(format="s16", layout="stereo", samples=480)
+        frame.planes[0].update(pcm_bytes)
         frame.sample_rate = 48000
         frame.pts = self.pts
         self.pts += 480
@@ -222,7 +273,7 @@ def watch_clipboard(runtime):
 
 def relay(peer, control=0, output=1, high_water=1536*1024, check=None, audio=None, measure=False, opus=False, sink=None, ssh_watch=None, clipboard=None):
     mouse=PlasmaMouse(peer) if PLASMA else None
-    queue=bytearray()  # Whole records, except what was already written.
+    queue=_Buffer()  # Whole records, except what was already written.
     pad_box=[None]
     try:
         return _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus,sink,ssh_watch,clipboard,pad_box)
@@ -250,7 +301,7 @@ def farewell(output,queue):
     try:
         while queue and select.select([],[output],[],max(0,deadline-time.monotonic()))[1]:
             try:
-                del queue[:os.write(output,queue)]
+                queue.write(output)
             except BlockingIOError:
                 pass
     except OSError:
@@ -286,11 +337,11 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
     """Keep reading the desktop when the SSH writer stalls. Never split a record."""
     if not sink:
         os.set_blocking(output, False)
-    buf = bytearray()
+    buf = _Buffer()
     state = "forward"
-    inputs = bytearray()
-    pcm=bytearray()
-    clip_buf=bytearray()
+    inputs = _Buffer()
+    pcm=_Buffer()
+    clip_buf=_Buffer()
     clip_fd=clipboard.stdout if clipboard else None
     last_mac_clip=None
     last_mac_clip_at=0
@@ -325,11 +376,7 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
             sink.send_audio(data)
         else:
             queue.extend(data)
-    def emit_video(data):
-        if sink:
-            sink.send_video(data)
-        else:
-            queue.extend(data)
+    emit_video = sink.send_video if sink else queue.extend
     if audio is False:
         emit_ctrl(b"audio-off\n")
     rate=Bitrate() if "--adapt" in sys.argv else None
@@ -349,9 +396,7 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
                 clip_fd=None
             else:
                 clip_buf.extend(chunk)
-                while (nl := clip_buf.find(b"\n")) >= 0:
-                    cline=bytes(clip_buf[:nl])
-                    del clip_buf[:nl+1]
+                for cline in clip_buf.lines():
                     if cline.startswith(b"clip ") and len(cline) < 350000:
                         now_ns = time.monotonic_ns()
                         if last_mac_clip is not None and now_ns - last_mac_clip_at < 5_000_000_000 and cline[5:] == last_mac_clip:
@@ -366,9 +411,7 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
                 return
             inputs.extend(raw)
             # Do not inject a resync command in the middle of an input event.
-            while (end := inputs.find(b"\n")) >= 0:
-                line = bytes(inputs[:end])
-                del inputs[:end+1]
+            for line in inputs.lines():
                 if line.startswith(b"H "):
                     if history:
                         history.publish(line[2:],stats)
@@ -417,7 +460,7 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
                 raise ValueError("invalid input record")
         if output in w:
             try:
-                del queue[:os.write(output,queue)]
+                queue.write(output)
             except BlockingIOError:
                 pass
         if sound and sound in r:
@@ -429,38 +472,39 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
             while len(pcm)>=1920:
                 stamp=time.monotonic_ns()-(len(pcm)-1920)*1_000_000_000//192000
                 if started and (sink or (state=="forward" and len(queue)<262144)):
-                    block=pcm[:1920]
+                    active=not pcm.data.startswith(_SILENCE_1920, pcm.pos)
                     if audio_enc:
-                        active=any(block)
                         if active:
                             opus_tail=5
                         if active or opus_tail>0:
                             if not active:
                                 opus_tail-=1
-                            encoded=audio_enc.encode(block)
+                            with memoryview(pcm.data)[pcm.pos:pcm.pos+1920] as block:
+                                encoded=audio_enc.encode(block)
                             if encoded:
                                 emit_audio(f"opus {stamp} {len(encoded)}\n".encode()+encoded)
                         else:
                             emit_audio(f"opus {stamp} 0\n".encode())
-                    elif any(block):
-                        emit_audio(f"pcm {stamp} 1920\n".encode()+block)
+                    elif active:
+                        with memoryview(pcm.data)[pcm.pos:pcm.pos+1920] as block:
+                            emit_audio(f"pcm {stamp} 1920\n".encode()+block)
                     else:
                         emit_audio(f"pcm {stamp} 0\n".encode())
                 elif started:
                     stats[0]+=1
-                del pcm[:1920]
+                pcm.consume(1920)
         if peer in r:
-            raw = peer.recv(65536)
+            raw = peer.recv(_READ_SIZE)
             if not raw:
                 raise ConnectionAbortedError
             buf.extend(raw)
-            while (end := buf.find(b"\n")) >= 0:
-                header = bytes(buf[:end])
+            while (end := buf.data.find(b"\n", buf.pos)) >= 0:
+                header = bytes(buf.data[buf.pos:end])
                 size = int(header.split()[-1])
                 if not 0 < size <= 16777216:
                     raise ValueError("invalid frame length")
                 length = end+1+size
-                if len(buf)<length:
+                if len(buf.data)<length:
                     break
                 if (header.startswith(b"0 V ") or header.startswith(b"0 A ")) and state!="drain":
                     # Also covers a host that restarted its own encoder or switched codec.
@@ -470,21 +514,30 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
                 if state=="forward":
                     started=True
                     stamp=time.monotonic_ns()
-                    out=bytearray()
-                    if audio or rate:
-                        out.extend(f"clock {stamp}\n".encode())
-                    if check:
-                        check.frame(header,buf[end+1:length])
-                    block=pack_record(header,buf[end+1:length])
-                    if measure and key_time:
-                        out.extend(f"measure {time.monotonic_ns()-key_time}\n".encode())
-                        key_time=None
-                    out.extend(block)
-                    emit_video(out)
+                    prefix=f"clock {stamp}\n".encode() if audio or rate else b""
+                    with memoryview(buf.data)[end+1:length] as payload:
+                        if check:
+                            check.frame(header,payload)
+                        line,body=_record_parts(header,payload)
+                        if measure and key_time:
+                            prefix+=f"measure {time.monotonic_ns()-key_time}\n".encode()
+                            key_time=None
+                        block_size=len(line)+1+len(body)
+                        if sink:
+                            sink.send_video(b"".join((prefix,line,b"\n",body)))
+                        else:
+                            if prefix:
+                                queue.extend(prefix)
+                            if body is payload:
+                                # The original header and payload are already contiguous.
+                                queue.extend(memoryview(buf.data)[buf.pos:length])
+                            else:
+                                queue.extend(line+b"\n")
+                                queue.extend(body)
                     if rate:
-                        rate.record(stamp,len(block))
+                        rate.record(stamp,block_size)
                     backlog=sink.video_queued() if sink else len(queue)
-                    prior_backlog=max(0, backlog-len(block))
+                    prior_backlog=max(0, backlog-block_size)
                     # Earlier records are still waiting: ask the host to pause
                     # its lossless cleanup. Older hosts ignore this.
                     if prior_backlog>196608 and stamp-settle_held>100_000_000:
@@ -497,7 +550,7 @@ def _relay(peer,control,output,high_water,check,audio,measure,mouse,queue,opus=F
                         state="drain"
                         if rate:
                             tune(rate.congested(time.monotonic_ns()))
-                del buf[:length]
+                buf.consume(length-buf.pos)
         if state=="drain" and ((sink and sink.video_queued()==0) or (not sink and not queue)):
             # Y forces a new IDR without releasing held keys/buttons.
             peer.sendall(b"Y\n")
@@ -531,6 +584,7 @@ def _stop_proc(p, timeout=2):
 
 def bridge():
     peer = socket.socket(socket.AF_UNIX)
+    _tune_socket(peer)
     w = _arg_int("--width", 3440, 640, 7680)
     h = _arg_int("--height", 1440, 480, 4320)
     for attempt in range(150):
@@ -596,7 +650,7 @@ def bridge():
                     return
                 peer.sendall(data)
             else:
-                data = peer.recv(65536)
+                data = peer.recv(_READ_SIZE)
                 if not data:
                     return
                 sys.stdout.buffer.write(data)
@@ -613,9 +667,9 @@ def _serve(listener,host,children,viewer):
     os.set_blocking(host.stdin.fileno(), False)
     peer = None
     ready = False
-    pending = bytearray()
-    to_host = bytearray()
-    records = bytearray()
+    pending = _Buffer()
+    to_host = _Buffer()
+    records = _Buffer()
     tail = b""
     grabbed = False
     def queue_host(data):
@@ -633,8 +687,7 @@ def _serve(listener,host,children,viewer):
         r,w,_ = select.select(readers, writers, [], 1)
         if host.stdin in w and to_host:
             try:
-                written = os.write(host.stdin.fileno(), to_host)
-                del to_host[:written]
+                to_host.write(host.stdin.fileno())
             except BlockingIOError:
                 pass
             except OSError:
@@ -649,29 +702,30 @@ def _serve(listener,host,children,viewer):
                 pending.clear()
                 detach()
             peer = new
+            _tune_socket(peer)
             tail,grabbed = b"",False
             peer.setblocking(False)
             ready = False
             queue_host(b"S\n")
         if host.stdout in r:
-            chunk = os.read(host.stdout.fileno(),65536)
+            chunk = os.read(host.stdout.fileno(),_READ_SIZE)
             if not chunk:
                 break
             records.extend(chunk)
-            while (end := records.find(b"\n")) >= 0:
-                line = records[:end]
+            while (end := records.data.find(b"\n", records.pos)) >= 0:
+                line = records.data[records.pos:end]
                 if line == b"reset":
                     ready = True
-                    del records[:end+1]
+                    records.consume(end+1-records.pos)
                     continue
                 if line == b"complete":
                     return
                 count = end+1+int(line.split()[-1])
-                if len(records)<count:
+                if len(records.data)<count:
                     break
                 if peer and ready:
-                    pending.extend(records[:count])
-                del records[:count]
+                    pending.extend(memoryview(records.data)[records.pos:count])
+                records.consume(count-records.pos)
         try:
             if peer in r:
                 data = peer.recv(4096)
@@ -685,7 +739,9 @@ def _serve(listener,host,children,viewer):
                     if PlasmaMouse.toggle in seen else seen
                 tail = tail[1-len(PlasmaMouse.toggle):]
             if peer in w:
-                del pending[:peer.send(pending)]
+                with memoryview(pending.data)[pending.pos:] as unread:
+                    written = peer.send(unread)
+                pending.consume(written)
         except BlockingIOError:
             pass
         except ConnectionError:
