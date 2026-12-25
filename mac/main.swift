@@ -146,20 +146,22 @@ final class Renderer {
         out.clearColor = MTLClearColorMake(0,0,0,1)
     }
     func draw(_ target: MTLTexture, drawable: CAMetalDrawable? = nil) throws {
-        let out = pass.colorAttachments[0]!
-        out.texture = target
-        defer { out.texture = nil }
-        guard let command = canvas.queue.makeCommandBuffer(),
-              let encoder = command.makeRenderCommandEncoder(descriptor: pass)
-        else { throw Failure("Display unavailable") }
+        guard let command = canvas.queue.makeCommandBuffer() else { throw Failure("Display unavailable") }
+        let source = canvas.displayTexture(for: command)
         let w = Double(target.width), h = Double(target.height)
-        let cw = Double(canvas.width), ch = Double(canvas.height)
+        let cw = Double(source.width), ch = Double(source.height)
         let scale = latencyTest && !testFullScreen && !testLarge ? min(80.0/cw,h/ch) : min(w/cw, h/ch)
         let dw = cw*scale, dh = ch*scale
+        let out = pass.colorAttachments[0]!
+        out.texture = target
+        out.loadAction = dw >= w - 0.5 && dh >= h - 0.5 ? .dontCare : .clear
+        defer { out.texture = nil }
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass)
+        else { throw Failure("Display unavailable") }
         encoder.setViewport(MTLViewport(originX: (w-dw)/2, originY: (h-dh)/2,
                                         width: dw, height: dh, znear: 0, zfar: 1))
         encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentTexture(canvas.texture, index: 0)
+        encoder.setFragmentTexture(source, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         if let drawable { command.present(drawable) }
@@ -287,9 +289,9 @@ final class LatencyProbe {
             }
         }
         command=try draw()
-        canvas.waitForReadback()
+        let texture = try canvas.readableTexture()
         var p=[UInt8](repeating:0,count:4)
-        canvas.texture.getBytes(&p,bytesPerRow:4,
+        texture.getBytes(&p,bytesPerRow:4,
             from:MTLRegionMake2D(canvas.width/2,canvas.height/2,1,1),mipmapLevel:0)
         let green=p[1]>155 && p[0]<95 && p[2]<95
         let magenta=p[0]>155 && p[2]>155 && p[1]<95
@@ -980,7 +982,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                     }
                 }) {
                     let sample = panelCheck && ProcessInfo.processInfo.systemUptime < until
-                        ? canvas.panelSample() : nil
+                        ? try canvas.panelSample() : nil
                     try DispatchQueue.main.sync {
                         guard self.active === task else { throw Failure("Disconnected") }
                         self.screen.canvasSize = CGSize(width: canvas.width, height: canvas.height)

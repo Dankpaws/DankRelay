@@ -64,7 +64,9 @@ private struct BitReader {
 
 // Parse one AV1 temporal unit into ISO BMFF sample bytes (no temporal delimiter)
 // and an optional av1C configuration record when a Sequence Header OBU is present.
-private func parseAV1(_ bytes: UnsafeBufferPointer<UInt8>, sample: inout Data) throws -> Data? {
+private func parseAV1(_ bytes: UnsafeBufferPointer<UInt8>, into sample: UnsafeMutableRawBufferPointer) throws
+    -> (av1C: Data?, count: Int) {
+    var count = 0
     var seqObu: Range<Int>?
     var seqPayload: Range<Int>?
     var i = 0
@@ -95,12 +97,13 @@ private func parseAV1(_ bytes: UnsafeBufferPointer<UInt8>, sample: inout Data) t
             seqPayload = j..<end
         }
         if obuType != 2 { // Strip Temporal Delimiter OBU for ISO BMFF / VideoToolbox.
-            sample.append(bytes.baseAddress!.advanced(by: i), count: end - i)
+            memcpy(sample.baseAddress!.advanced(by: count), bytes.baseAddress!.advanced(by: i), end - i)
+            count += end - i
         }
         i = end
     }
-    guard !sample.isEmpty else { throw Failure("Empty AV1 sample") }
-    guard let seqObu, let seqPayload else { return nil }
+    guard count > 0 else { throw Failure("Empty AV1 sample") }
+    guard let seqObu, let seqPayload else { return (nil, count) }
     var r = BitReader(bytes: UnsafeBufferPointer(rebasing: bytes[seqPayload]))
     let profile = try r.read(3)
     _ = try r.read(1) // still_picture
@@ -175,7 +178,7 @@ private func parseAV1(_ bytes: UnsafeBufferPointer<UInt8>, sample: inout Data) t
         0x00,
     ])
     av1C.append(contentsOf: bytes[seqObu])
-    return av1C
+    return (av1C, count)
 }
 
 final class Decoder {
@@ -228,50 +231,65 @@ final class Decoder {
         try openSession(format, width: width, height: height)
     }
 
-    // CoreMedia gets its own copy below, so this storage can be reused immediately.
-    private var sample = Data()
+    // Decode is synchronous. Pack directly into one contiguous block and
+    // describe only its populated prefix in the single-sample size table.
+    private var block: CMBlockBuffer?
+    private func sampleStorage(_ size: Int) throws -> UnsafeMutableRawBufferPointer {
+        guard size > 0 else { throw Failure("Empty sample") }
+        let capacity = block.map { CMBlockBufferGetDataLength($0) } ?? 0
+        if size > capacity {
+            var next: CMBlockBuffer?
+            try check(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil,
+                blockLength: size, blockAllocator: nil, customBlockSource: nil,
+                offsetToData: 0, dataLength: size, flags: kCMBlockBufferAssureMemoryNowFlag,
+                blockBufferOut: &next))
+            block = next
+        }
+        guard let block else { throw Failure("No sample storage") }
+        var data: UnsafeMutablePointer<CChar>?
+        try check(CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
+            totalLengthOut: nil, dataPointerOut: &data))
+        guard let data else { throw Failure("No sample bytes") }
+        return UnsafeMutableRawBufferPointer(start: data, count: size)
+    }
+
     func decode(_ kind: String, width: Int, height: Int, _ bytes: UnsafeBufferPointer<UInt8>) throws -> CVPixelBuffer {
         if codec != kind || decWidth != width || decHeight != height {
             if let session { VTDecompressionSessionInvalidate(session) }
             session = nil; format = nil
         }
         codec = kind
-        sample.removeAll(keepingCapacity: true)
-        sample.reserveCapacity(bytes.count)
+        let sampleSize: Int
         if kind == "A" {
-            let config = try parseAV1(bytes, sample: &sample)
+            let parsed = try parseAV1(bytes, into: sampleStorage(bytes.count))
             if session == nil {
-                guard let av1C = config else { throw Failure("Missing AV1 sequence header") }
+                guard let av1C = parsed.av1C else { throw Failure("Missing AV1 sequence header") }
                 bitDepth = (av1C.count > 2 && (av1C[2] & 0x40) != 0) ? 10 : 8
                 try configureAV1(av1C, width: width, height: height)
             }
+            sampleSize = parsed.count
         } else {
             let nals = try units(bytes)
             if session == nil {
                 bitDepth = 8
                 try configureHEVC(bytes, nals, width: width, height: height)
             }
-            for nal in nals where !(32...34).contains((bytes[nal.lowerBound] >> 1) & 63) {
-                var size = UInt32(nal.count).bigEndian
-                withUnsafeBytes(of: &size) { sample.append(contentsOf: $0) }
-                sample.append(bytes.baseAddress!.advanced(by: nal.lowerBound), count: nal.count)
+            let payload = nals.lazy.filter { !(32...34).contains((bytes[$0.lowerBound] >> 1) & 63) }
+            sampleSize = payload.reduce(0) { $0 + 4 + $1.count }
+            let storage = try sampleStorage(sampleSize)
+            var offset = 0
+            for nal in payload {
+                storage.storeBytes(of: UInt32(nal.count).bigEndian, toByteOffset: offset, as: UInt32.self)
+                offset += 4
+                memcpy(storage.baseAddress!.advanced(by: offset), bytes.baseAddress!.advanced(by: nal.lowerBound), nal.count)
+                offset += nal.count
             }
         }
-        guard !sample.isEmpty else { throw Failure("Empty sample") }
-        guard let session, let format else { throw Failure("No video decoder") }
-        var block: CMBlockBuffer?
-        try check(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil,
-            blockLength: sample.count, blockAllocator: nil, customBlockSource: nil,
-            offsetToData: 0, dataLength: sample.count, flags: 0, blockBufferOut: &block))
-        guard let block else { throw Failure("Empty sample") }
-        try sample.withUnsafeBytes { p in
-            try check(CMBlockBufferReplaceDataBytes(with: p.baseAddress!, blockBuffer: block,
-                                                     offsetIntoDestination: 0, dataLength: p.count))
-        }
+        guard let session, let format, let block else { throw Failure("No video decoder") }
         var buffer: CMSampleBuffer?
         try check(CMSampleBufferCreateReady(allocator: nil, dataBuffer: block,
             formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 0,
-            sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: [sample.count],
+            sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: [sampleSize],
             sampleBufferOut: &buffer))
         guard let buffer else { throw Failure("Invalid sample") }
         var image: CVPixelBuffer?
@@ -291,7 +309,33 @@ final class Decoder {
 final class Canvas {
     let device: MTLDevice
     let queue: MTLCommandQueue
-    private(set) var texture: MTLTexture
+    private var texture: MTLTexture
+    private var activeVideoImage: CVPixelBuffer?
+    private var activeVideoTexture: CVMetalTexture?
+    private let textureLock = NSLock()
+
+    private var displayTexture: MTLTexture {
+        activeVideoTexture.flatMap { CVMetalTextureGetTexture($0) } ?? texture
+    }
+
+    // A redraw can race the stream thread. Snapshot both owners with the texture.
+    func displayTexture(for command: MTLCommandBuffer) -> MTLTexture {
+        textureLock.lock()
+        defer { textureLock.unlock() }
+        retainVideo(until: command)
+        return displayTexture
+    }
+
+    private func retainVideo(until command: MTLCommandBuffer) {
+        guard let image = activeVideoImage, let wrapped = activeVideoTexture else { return }
+        command.addCompletedHandler { _ in withExtendedLifetime((image, wrapped)) {} }
+    }
+
+    private func clearVideo() {
+        activeVideoTexture = nil
+        activeVideoImage = nil
+    }
+
     private(set) var width: Int
     private(set) var height: Int
     private var cache: CVMetalTextureCache?
@@ -319,8 +363,10 @@ final class Canvas {
 
     private func resize(_ w: Int, _ h: Int) throws {
         guard w != width || h != height else { return }
-        waitForReadback()
+        // The incoming full frame replaces every pixel of the old canvas.
+        lastUpdate?.waitUntilCompleted()
         texture = try Self.makeTexture(device, w, h)
+        clearVideo()
         width = w; height = h
     }
 
@@ -333,55 +379,62 @@ final class Canvas {
     private let slots = [Slot(), Slot()]
     private var nextSlot = 0
 
+    private func materializeVideo(_ cmd: MTLCommandBuffer, _ blit: MTLBlitCommandEncoder) {
+        guard activeVideoTexture != nil else { return }
+        retainVideo(until: cmd)
+        blit.copy(from: displayTexture, to: texture)
+        clearVideo()
+    }
+
     private func update(_ kind: String, _ rect: MTLRegion, _ bytes: UnsafeBufferPointer<UInt8>) throws {
-        var image: CVPixelBuffer?
-        var wrapped: CVMetalTexture?
-        var source: MTLTexture?
+        if pipeline {
+            errorLock.lock()
+            let previous = renderError
+            errorLock.unlock()
+            if let previous { throw previous }
+        }
         if kind == "V" || kind == "A" {
-            try resize(rect.size.width, rect.size.height)
-            let frame = try decoder.decode(kind, width: width, height: height, bytes)
-            image = frame
+            let w = rect.size.width, h = rect.size.height
+            let image = try decoder.decode(kind, width: w, height: h, bytes)
             guard let cache else { throw Failure("No decoder texture cache") }
             if frames > 0 && frames % 120 == 0 { CVMetalTextureCacheFlush(cache, 0) }
-            try check(CVMetalTextureCacheCreateTextureFromImage(nil, cache, frame, nil,
-                .bgra8Unorm, width, height, 0, &wrapped))
-            guard let wrapped, let src = CVMetalTextureGetTexture(wrapped) else {
+            var wrapped: CVMetalTexture?
+            try check(CVMetalTextureCacheCreateTextureFromImage(nil, cache, image, nil,
+                .bgra8Unorm, w, h, 0, &wrapped))
+            guard let wrapped, CVMetalTextureGetTexture(wrapped) != nil else {
                 throw Failure("No decoder texture")
             }
-            source = src
+            textureLock.lock()
+            defer { textureLock.unlock() }
+            try resize(w, h)
+            activeVideoImage = image
+            activeVideoTexture = wrapped
+            frames += 1
+            return
         }
-
         let slot = slots[nextSlot]
         let available = slot.available
         available.wait()
         var submitted = false
         defer { if !submitted { available.signal() } }
-        errorLock.lock()
-        let previous = renderError
-        errorLock.unlock()
-        if let previous { throw previous }
-        if source == nil && (slot.upload?.length ?? 0) < bytes.count {
+        if (slot.upload?.length ?? 0) < bytes.count {
             slot.upload = device.makeBuffer(length: bytes.count, options: .storageModeShared)
             guard slot.upload != nil else { throw Failure("Tile upload failed") }
         }
+        let src = slot.upload!
+        memcpy(src.contents(), bytes.baseAddress!, bytes.count)
+        textureLock.lock()
+        defer { textureLock.unlock() }
         guard let cmd = queue.makeCommandBuffer(), let blit = cmd.makeBlitCommandEncoder()
         else { throw Failure("Metal command failed") }
-        if let source {
-            blit.copy(from: source, to: texture)
-            frames += 1
-        } else {
-            let src = slot.upload!
-            memcpy(src.contents(), bytes.baseAddress!, bytes.count)
-            blit.copy(from: src, sourceOffset: 0, sourceBytesPerRow: rect.size.width*4,
-                sourceBytesPerImage: bytes.count, sourceSize: rect.size, to: texture,
-                destinationSlice: 0, destinationLevel: 0, destinationOrigin: rect.origin)
-            patches += 1
-        }
+        materializeVideo(cmd, blit)
+        blit.copy(from: src, sourceOffset: 0, sourceBytesPerRow: rect.size.width*4,
+            sourceBytesPerImage: bytes.count, sourceSize: rect.size, to: texture,
+            destinationSlice: 0, destinationLevel: 0, destinationOrigin: rect.origin)
+        patches += 1
         blit.endEncoding()
         if pipeline {
-            let keep = (image, wrapped)
             cmd.addCompletedHandler { [weak self] result in
-                withExtendedLifetime(keep) {}
                 if let error = result.error, let self {
                     self.errorLock.lock()
                     self.renderError = error
@@ -396,7 +449,7 @@ final class Canvas {
             return
         }
         cmd.commit()
-        withExtendedLifetime((image, wrapped)) { cmd.waitUntilCompleted() }
+        cmd.waitUntilCompleted()
         if let error = cmd.error { throw error }
     }
 
@@ -413,14 +466,28 @@ final class Canvas {
     private let errorLock=NSLock()
     private var renderError:Error?
     private var lastUpdate:MTLCommandBuffer?
-    func waitForReadback() { lastUpdate?.waitUntilCompleted() }
+    func readableTexture() throws -> MTLTexture {
+        textureLock.lock()
+        defer { textureLock.unlock() }
+        if activeVideoTexture != nil {
+            guard let cmd = queue.makeCommandBuffer(), let blit = cmd.makeBlitCommandEncoder()
+            else { throw Failure("Metal command failed") }
+            materializeVideo(cmd, blit)
+            blit.endEncoding()
+            lastUpdate = cmd
+            cmd.commit()
+        }
+        lastUpdate?.waitUntilCompleted()
+        if let error = lastUpdate?.error { throw error }
+        return texture
+    }
     var lastVideo=false
     private(set) var videoCodec="HEVC"
     var audioCodec:String?
     var transport="SSH"
     // Diagnostic only: count sharp horizontal changes and dark pixels, never save pixels.
-    func panelSample() -> String {
-        waitForReadback()
+    func panelSample() throws -> String {
+        let texture = try readableTexture()
         var pixels=[UInt8](repeating:0,count:width*32*4)
         texture.getBytes(&pixels,bytesPerRow:width*4,
             from:MTLRegionMake2D(0,height-32,width,32),mipmapLevel:0)
@@ -527,6 +594,9 @@ final class Canvas {
             if line == "reset" && seq > 0 {
                 seq = 0
                 resets += 1
+                textureLock.lock()
+                clearVideo()
+                textureLock.unlock()
                 decoder = Decoder()
                 continue
             }
