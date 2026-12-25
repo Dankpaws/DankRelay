@@ -1,0 +1,401 @@
+import AppKit
+import Network
+import VideoToolbox
+
+struct AutoTuneSettings {
+    var autoMode: Bool {
+        get { UserDefaults.standard.object(forKey: "AutoMode") as? Bool ?? true }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: "AutoMode") }
+    }
+}
+
+struct AutoProfile: Codable {
+    let transport, codec: String
+    let maxBitrateMbps: Int
+    let resolutionMode, qualityTier, summary: String
+    let reasons: [String]
+
+    static let fallback = AutoProfile(transport: "ssh", codec: "hevc", maxBitrateMbps: 15,
+        resolutionMode: "1920x1080", qualityTier: "Low-Bandwidth", summary: "Safe defaults", reasons: [])
+}
+
+struct LinkProbeResult: Codable {
+    let date: Date
+    let scale: Double
+    let gpuName: String
+    let mbps, rttMs, jitterMs: Double
+    let profile: AutoProfile
+}
+
+final class AutoTuneManager {
+    let settings = AutoTuneSettings()
+    var sheet: LinkProbeWindowController?
+    var modeItem: NSMenuItem?
+    var codecItem: NSMenuItem?
+    var transportItem: NSMenuItem?
+
+    func cached(_ host: String, scale: Double) -> AutoProfile? {
+        guard let data = UserDefaults.standard.data(forKey: "LinkProbe." + host),
+              let result = try? JSONDecoder().decode(LinkProbeResult.self, from: data),
+              result.scale == scale, (0..<86400).contains(-result.date.timeIntervalSinceNow)
+        else { return nil }
+        return result.profile
+    }
+
+    func save(_ result: LinkProbeResult, host: String) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(result), forKey: "LinkProbe." + host)
+    }
+}
+
+// All measurements use the client's monotonic clock. SSH setup and capability
+// detection are outside both the echo samples and the download interval.
+private struct LinkProbe {
+    let width, height: Int
+    let scale: Double
+    let clientAV1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+    private struct Host: Decodable { let gpuName: String }
+    private struct Offer: Decodable {
+        let host, token: String?
+        let port: UInt16?
+    }
+
+    private func reachable(_ offer: Offer) -> Bool {
+        guard let host = offer.host, let token = offer.token, let number = offer.port,
+              let port = NWEndpoint.Port(rawValue: number) else { return false }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: .udp)
+        defer { connection.cancel() }
+        let received = DispatchSemaphore(value: 0)
+        let challenge = Data(token.utf8)
+        connection.start(queue: DispatchQueue.global())
+        connection.receiveMessage { data, _, _, _ in
+            if data == challenge { received.signal() }
+        }
+        connection.send(content: challenge, completion: .idempotent)
+        return received.wait(timeout: .now() + 0.5) == .success
+    }
+
+    func run(_ task: Process, progress: (String) -> Void) throws -> LinkProbeResult {
+        let input = (task.standardInput as! Pipe).fileHandleForWriting
+        let output = (task.standardOutput as! Pipe).fileHandleForReading
+        defer {
+            try? input.close()
+            try? output.close()
+            if task.isRunning { task.terminate() }
+        }
+        func read(_ count: Int) throws -> Data {
+            var bytes = Data()
+            while bytes.count < count {
+                guard let part = try output.read(upToCount: count - bytes.count), !part.isEmpty
+                else { throw Failure("Check SSH access and install probe_link.py beside desktop.py.") }
+                bytes.append(part)
+            }
+            return bytes
+        }
+        func line() throws -> Data {
+            var data = Data()
+            while data.count < 8192 {
+                let byte = try read(1)[0]
+                if byte == 10 { return data }
+                data.append(byte)
+            }
+            throw Failure("Invalid probe response")
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let caps = try decoder.decode(Host.self, from: line())
+        progress("2 of 4   Latency & Jitter")
+        func now() -> Double { ProcessInfo.processInfo.systemUptime }
+        var samples = [Double]()
+        let start = now()
+        // Warm up once. Limit round trips on high-latency WAN connections.
+        for i in 0...20 {
+            let sent = now()
+            try input.write(contentsOf: Data("ping\n".utf8))
+            guard try line() == Data("pong".utf8) else { throw Failure("Invalid echo") }
+            if i > 0 { samples.append((now() - sent) * 1000) }
+            if i >= 5 && now() - start > 0.45 { break }
+        }
+        samples.sort()
+        let rtt = samples[samples.count / 2]
+        let deviations = samples.map { abs($0 - rtt) }.sorted()
+        let jitter = deviations[Int(ceil(Double(samples.count) * 0.95)) - 1]
+
+        progress("3 of 4   Bandwidth Throughput")
+        try input.write(contentsOf: Data("download\n".utf8))
+        var bytes = 0
+        var first: Double?
+        while true {
+            let header = try read(12)
+            let size = header.suffix(4).reduce(0) { $0 * 256 + Int($1) }
+            if size == 0 { break }
+            guard size <= 65536 else { throw Failure("Invalid bandwidth frame") }
+            if first == nil { first = now() }
+            _ = try read(size)
+            bytes += size
+        }
+        guard let first, now() > first else { throw Failure("Empty bandwidth test") }
+        let mbps = Double(bytes) * 8e-6 / (now() - first)
+        progress("4 of 4   QUIC Reachability")
+        try input.write(contentsOf: Data("udp\n".utf8))
+        let offer = try decoder.decode(Offer.self, from: line())
+        let metrics: [String: Any] = [
+            "rtt_ms": rtt, "jitter_ms": jitter, "mbps": mbps, "quic_ok": reachable(offer),
+            "client_av1": clientAV1, "display_w": width, "display_h": height, "scale": scale
+        ]
+        var request = try JSONSerialization.data(withJSONObject: metrics)
+        request.append(10)
+        try input.write(contentsOf: request)
+        let profile = try decoder.decode(AutoProfile.self, from: line())
+        guard [15, 30, 60, 100].contains(profile.maxBitrateMbps) else { throw Failure("Invalid profile") }
+        return LinkProbeResult(date: Date(), scale: scale, gpuName: caps.gpuName,
+                               mbps: mbps, rttMs: rtt, jitterMs: jitter, profile: profile)
+    }
+}
+
+final class LinkProbeWindowController: NSWindowController {
+    private let task = Process()
+    private let stage = NSTextField(labelWithString: "1 of 4   Host Capabilities")
+    private let spinner = NSProgressIndicator()
+    private let apply = NSButton(title: "Apply Auto Profile", target: nil, action: nil)
+    private var result: LinkProbeResult?
+    private var completion: ((Bool, LinkProbeResult?) -> Void)?
+
+    init(host: String) {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 368),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "Connection & Bandwidth Test · \(host)"
+        super.init(window: panel)
+        let root = panel.contentView!
+        stage.frame = NSRect(x: 24, y: 288, width: 492, height: 58)
+        stage.font = .systemFont(ofSize: 15, weight: .semibold)
+        stage.maximumNumberOfLines = 3
+        stage.lineBreakMode = .byWordWrapping
+        root.addSubview(stage)
+        spinner.isDisplayedWhenStopped = false
+        spinner.style = .spinning
+        spinner.frame = NSRect(x: 254, y: 168, width: 32, height: 32)
+        root.addSubview(spinner)
+        let close = NSButton(title: "Cancel", target: self, action: #selector(dismissProbe))
+        close.keyEquivalent = "\u{1b}"
+        close.frame = NSRect(x: 18, y: 14, width: 106, height: 34)
+        root.addSubview(close)
+        apply.target = self
+        apply.action = #selector(acceptProfile)
+        apply.isHidden = true
+        apply.frame = NSRect(x: 332, y: 14, width: 190, height: 34)
+        root.addSubview(apply)
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic sheet") }
+
+    func begin(on parent: NSWindow, host: String, automatic: Bool,
+               completion: @escaping (Bool, LinkProbeResult?) -> Void) {
+        self.completion = completion
+        if automatic {
+            apply.title = "Skip Test & Connect"
+            apply.isHidden = false
+        }
+        parent.beginSheet(window!)
+        spinner.startAnimation(nil)
+        let display = parent.screen ?? NSScreen.main
+        let probe = LinkProbe(width: Int(display?.frame.width ?? 1920),
+                              height: Int(display?.frame.height ?? 1080),
+                              scale: Double(display?.backingScaleFactor ?? 1))
+        let desktop = remoteScriptPath ?? ".local/share/dankrelay/\(plasma ? "plasma1" : "desktop1")/desktop.py"
+        let directory = (desktop as NSString).deletingLastPathComponent
+        let path = directory.isEmpty ? "probe_link.py" : (directory as NSString).appendingPathComponent("probe_link.py")
+        let relative = path.hasPrefix("~/") ? String(path.dropFirst(2)) : path
+        let quoted = relative.replacingOccurrences(of: "'", with: "'\\''")
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        task.arguments = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                          "-o", "ConnectTimeout=4", "-o", "Compression=no", "--", host,
+                          "python3 '\(quoted)' --interactive --duration 1.7"]
+        task.standardInput = Pipe()
+        task.standardOutput = Pipe()
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch {
+            failed(error, automatic: automatic)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.task.isRunning else { return }
+            self.task.terminate()
+        }
+        let process = task
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let value = try probe.run(process) { message in
+                    DispatchQueue.main.async { [weak self] in self?.stage.stringValue = message }
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.completion != nil else { return }
+                    self.result = value
+                    if automatic { self.acceptProfile() } else { self.showCards(value) }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in self?.failed(error, automatic: automatic) }
+            }
+        }
+    }
+
+    private func failed(_ error: Error, automatic: Bool) {
+        spinner.stopAnimation(nil)
+        if automatic { acceptProfile() }
+        else { stage.stringValue = "Test unavailable. " + error.localizedDescription }
+    }
+
+    private func showCards(_ value: LinkProbeResult) {
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        let p = value.profile
+        stage.stringValue = value.gpuName
+        let resolution = ["auto": "Native 1×", "hidpi": "HiDPI", "1920x1080": "1080p"][p.resolutionMode] ?? p.resolutionMode
+        let cards = [
+            ("Throughput", String(format: "%.1f Mbps", value.mbps)),
+            ("RTT / p95 jitter", String(format: "%.1f / %.1f ms", value.rttMs, value.jitterMs)),
+            ("Transport", p.transport.uppercased()), ("Codec", p.codec.uppercased()),
+            ("Bitrate & resolution", "\(p.maxBitrateMbps) Mbps · \(resolution)"),
+            ("Quality tier", p.qualityTier)
+        ]
+        for (i, card) in cards.enumerated() {
+            let box = NSBox(frame: NSRect(x: CGFloat(24 + 252 * (i % 2)), y: CGFloat(222 - 81 * (i / 2)),
+                                          width: 240, height: 73))
+            box.boxType = .custom
+            box.cornerRadius = 9
+            box.fillColor = .controlBackgroundColor
+            box.borderColor = .separatorColor
+            box.contentViewMargins = .zero
+            box.toolTip = p.reasons.joined(separator: "\n")
+            let label = NSTextField(labelWithString: card.0)
+            label.textColor = .secondaryLabelColor
+            label.frame = NSRect(x: 12, y: 40, width: 216, height: 20)
+            let number = NSTextField(labelWithString: card.1)
+            number.font = .systemFont(ofSize: 17, weight: .semibold)
+            number.frame = NSRect(x: 12, y: 11, width: 216, height: 25)
+            box.contentView?.addSubview(label)
+            box.contentView?.addSubview(number)
+            window?.contentView?.addSubview(box)
+        }
+        apply.isHidden = false
+        apply.keyEquivalent = "\r"
+    }
+
+    @objc private func dismissProbe() { finish(false) }
+    @objc private func acceptProfile() { finish(true) }
+
+    private func finish(_ accepted: Bool) {
+        if task.isRunning { task.terminate() }
+        if let panel = window { panel.sheetParent?.endSheet(panel) }
+        let callback = completion
+        completion = nil
+        callback?(accepted, result)
+    }
+}
+
+extension Viewer {
+    func installAutoMenu(_ menu: NSMenu, _ codec: NSMenuItem, _ transport: NSMenuItem) {
+        autoTune.codecItem = codec
+        autoTune.transportItem = transport
+        let index = menu.index(of: codec)
+        let mode = menu.insertItem(withTitle: "Auto Mode (Recommended)", action: #selector(toggleAuto),
+                                   keyEquivalent: "", at: index)
+        mode.target = self
+        mode.state = autoTune.settings.autoMode ? .on : .off
+        autoTune.modeItem = mode
+        let reset = menu.insertItem(withTitle: "Reset to Auto (Recommended)", action: #selector(resetAuto),
+                                    keyEquivalent: "", at: index + 1)
+        reset.target = self
+        let test = menu.insertItem(withTitle: "Run Connection Test…", action: #selector(testLink),
+                                   keyEquivalent: "t", at: index + 2)
+        test.target = self
+        test.keyEquivalentModifierMask = [.control, .option]
+        menu.insertItem(.separator(), at: index + 3)
+    }
+
+    func useCustomSettings() {
+        guard autoTune.settings.autoMode else { return }
+        autoTune.settings.autoMode = false
+        autoTune.modeItem?.state = .off
+        // Freeze the other three effective knobs when changing one.
+        let defaults = UserDefaults.standard
+        defaults.set(preferAV1, forKey: "PreferAV1")
+        defaults.set(preferQUIC, forKey: "PreferQUIC")
+        defaults.set(resolutionMode.rawValue, forKey: "ResolutionMode")
+        defaults.set(maxBitrateMbps, forKey: "MaxBitrateMbps")
+    }
+
+    private var probeHost: String {
+        let host = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return host.isEmpty ? defaultRemoteHost : host
+    }
+
+    func cachedProfile(_ host: String) -> AutoProfile? {
+        autoTune.cached(host, scale: Double((window.screen ?? NSScreen.main)?.backingScaleFactor ?? 1))
+    }
+
+    @objc private func toggleAuto() {
+        if autoTune.settings.autoMode { useCustomSettings() } else { resetAuto() }
+    }
+
+    @objc private func resetAuto() {
+        autoTune.settings.autoMode = true
+        autoTune.modeItem?.state = .on
+        if let profile = cachedProfile(probeHost) {
+            applyProfile(profile, live: true)
+        } else if active != nil {
+            runProbe(probeHost, automatic: true)
+        } else {
+            status.stringValue = "Auto will test the link on connect"
+        }
+    }
+
+    @objc private func testLink() {
+        guard !probeHost.isEmpty else {
+            status.stringValue = "Enter an SSH host to test"
+            return
+        }
+        runProbe(probeHost, automatic: false)
+    }
+
+    func runProbe(_ host: String, automatic: Bool) {
+        guard window.attachedSheet == nil, autoTune.sheet == nil else { return }
+        let connecting = automatic && active == nil
+        let sheet = LinkProbeWindowController(host: host)
+        autoTune.sheet = sheet
+        sheet.begin(on: window, host: host, automatic: automatic) { [weak self] accepted, result in
+            guard let self else { return }
+            self.autoTune.sheet = nil
+            guard accepted else { return }
+            if let result { self.autoTune.save(result, host: host) }
+            self.autoTune.settings.autoMode = true
+            self.autoTune.modeItem?.state = .on
+            if connecting { self.connect(afterProbe: true) }
+            else { self.applyProfile(result?.profile ?? .fallback, live: true) }
+        }
+    }
+
+    func applyProfile(_ profile: AutoProfile, live: Bool = false) {
+        let args = CommandLine.arguments
+        preferAV1 = args.contains("--av1") || profile.codec == "av1"
+        preferQUIC = !args.contains("--ssh") && (args.contains("--quic") || profile.transport == "quic")
+        maxBitrateMbps = profile.maxBitrateMbps
+        resolutionMode = ResolutionMode(rawValue: profile.resolutionMode) ?? .fhd
+        autoTune.codecItem?.state = preferAV1 ? .on : .off
+        autoTune.transportItem?.state = preferQUIC ? .on : .off
+        for item in bitrateItems { item.state = item.tag == maxBitrateMbps ? .on : .off }
+        for item in resolutionItems {
+            item.state = (item.representedObject as? String) == resolutionMode.rawValue ? .on : .off
+        }
+        guard live, active != nil else { return }
+        // Transport is negotiated once at startup. Disconnect preserves the Linux desktop.
+        guard let renderer, (renderer.canvas.transport == "QUIC") == preferQUIC else {
+            toggle()
+            connect(afterProbe: true)
+            return
+        }
+        screen.sendCodec(preferAV1)
+        screen.sendBitrate(maxBitrateMbps * 1_000_000)
+        let (width, height) = targetResolution()
+        screen.sendGeometry(width, height)
+    }
+}

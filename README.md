@@ -74,8 +74,10 @@ mv "DankRelay Plasma.app" "$HOME/Applications/"
    - **Show Connection Hub** (`⌘0`) disconnects the viewer. The Hub checks saved targets over SSH when opened or refreshed. Profiles live in `~/Library/Application Support/DankRelay/hosts.json`.
    - **Disconnect** leaves your Linux apps running so you can reconnect. **End Linux Session** closes them. A newer viewer automatically takes over from a stale one.
 3. App menu options:
+   - **Auto Mode (Recommended)** starts with a roughly two-second SSH link test. The viewer reuses the profile for up to 24 hours per host at the same display scale. Skipping the test or connecting to an older host defaults to SSH, HEVC, 1080p and 15 Mb/s.
+   - **Run Connection Test…** (⌃⌥T) measures throughput, round-trip time and jitter, then checks UDP reachability. Choose **Apply Auto Profile** to update the session. Changing transport reconnects to the same desktop. Changing any of the four settings below switches to Custom until you select **Reset to Auto (Recommended)**.
    - **Use AV1 Video**: switches live between HEVC and 10-bit AV1 without restarting the desktop. Both endpoints must support the selected codec (if AV1 initialization fails on the host, the encoder falls back to HEVC).
-   - **Use QUIC Transport**: on by default for new connections with SSH handshake fallback (`--ssh` forces SSH; toggling takes effect on reconnect).
+   - **Use QUIC Transport** takes effect on reconnect. Auto tries QUIC when aioquic is available and the UDP echo succeeds. A failed handshake falls back to SSH. Use `--ssh` to force SSH.
    - **Resolution**: **Match Display (Auto)**, **Match Display (HiDPI 2×)**, `3440 × 1440`, `2560 × 1440`, or `1920 × 1080` — dimensions are rounded down to multiples of 16 for NVENC alignment (e.g., `1920 × 1080` becomes `1920 × 1072`).
    - **Max Bitrate**: `15`, `30`, `60`, or `100 Mb/s` (live reconfigure; adaptive controller runs 4–60 Mb/s by default).
    - **Natural Scrolling**: smooth trackpad/mouse finger scrolling and discrete wheel scrolling.
@@ -113,7 +115,7 @@ From synthetic and simulated tests recorded in [docs/ENGINEERING-LOG.md](docs/EN
 
 ```bash
 # Linux host tests
-python3 -m unittest test_relay           # Relay, Opus, silence suppression, codec switch, QUIC split
+python3 -m unittest test_relay test_autotune  # Relay, Opus, silence suppression, codec switch, QUIC split
 make PREFIX=/usr check-encoder           # Encoder recovery, bitrate reconfigure, HEVC <-> AV1 switch
 
 # macOS viewer HUD test

@@ -15,7 +15,7 @@ mkdir -p "$payload"
 while IFS= read -r file; do
     cp "../$file" "$payload/"
 done < ../deploy-files.txt
-xcrun swiftc $flags -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift HostStore.swift Hub.swift Deploy.swift Updater.swift main.swift -o "$app/Contents/MacOS/DankRelay"
+xcrun swiftc $flags -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift HostStore.swift Hub.swift Deploy.swift Updater.swift AutoTune.swift main.swift -o "$app/Contents/MacOS/DankRelay"
 if [ -f make-icon.swift ]; then
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dr-icon.XXXXXX")
     trap 'rm -rf "$tmpdir"' EXIT
