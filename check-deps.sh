@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Preflight dependency checker for the DankRelay Linux host.
 set -u
+case "${1:-}" in
+    --json|--deploy)
+        if [ "$1" = --deploy ]; then shift; fi
+        exec python3 "$(dirname "$0")/deploy_probe.py" "$@" ;;
+esac
 
 PREFIX="${PREFIX:-/usr}"
 CUDA="${CUDA:-/usr/local/cuda}"

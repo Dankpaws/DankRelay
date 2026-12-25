@@ -2,11 +2,12 @@ import AppKit
 import MetalKit
 
 #if PLASMA
-let plasma = true
+let defaultDesktop = "plasma"
 #else
-let plasma = false
+let defaultDesktop = "icewm"
 #endif
 
+let plasma = (argValue("--desktop") ?? UserDefaults.standard.string(forKey: "RemoteDesktop") ?? defaultDesktop) == "plasma"
 let panelCheck = plasma && CommandLine.arguments.contains("--panel-check")
 let latencyTest = plasma && CommandLine.arguments.contains("--latency-test")
 // Presentation options for the timing test; see README.
@@ -727,6 +728,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                 return nil
             }
         }
+        appMenu.addItem(withTitle: "Setup New Linux Host…", action: #selector(setupHost), keyEquivalent: "").target = self
+        appMenu.addItem(.separator())
         if plasma || interactive {
             let stats=appMenu.addItem(withTitle:"Show Performance Overlay",action:#selector(toggleHUD(_:)),keyEquivalent:"h")
             sessionBar.overlayItem = stats
@@ -911,6 +914,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         } else {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps:true)
+            if CommandLine.arguments.contains("--connect-now") { toggle() }
         }
     }
     func testConnection() {

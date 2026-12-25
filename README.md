@@ -29,6 +29,10 @@ Low-latency headless Linux desktop and gaming streaming to macOS — built for s
 
 ## Quick Start
 
+From the checkout on your Mac, run `./deploy.sh user@linux-host` for Plasma or add `--de icewm`. Verify the SSH fingerprint when prompted. If prerequisites are missing, run the suggested commands on Linux and retry. The script installs the client in `~/Applications` with the host saved. In an existing app, choose **Setup New Linux Host…** to check, install and connect using verified SSH key access.
+
+Use `./deploy.sh --local` on Linux, `--dry-run` to preview either deployment, or `./deploy.sh --probe-local --json` for diagnostics. See `./deploy.sh --help` for options. Manual steps follow.
+
 ### 1. Check dependencies, build & install the Linux host
 
 ```bash

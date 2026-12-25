@@ -9,7 +9,12 @@ if [ "${1:-}" = --plasma ]; then
 fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp ../LICENSE "$app/Contents/Resources/LICENSE"
-xcrun swiftc $flags -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift HostStore.swift Hub.swift main.swift -o "$app/Contents/MacOS/DankRelay"
+payload="$app/Contents/Resources/Host"
+mkdir -p "$payload"
+while IFS= read -r file; do
+    cp "../$file" "$payload/"
+done < ../deploy-files.txt
+xcrun swiftc $flags -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift HostStore.swift Hub.swift Deploy.swift main.swift -o "$app/Contents/MacOS/DankRelay"
 if [ -f make-icon.swift ]; then
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dr-icon.XXXXXX")
     trap 'rm -rf "$tmpdir"' EXIT
