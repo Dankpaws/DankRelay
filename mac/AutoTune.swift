@@ -325,7 +325,7 @@ extension Viewer {
     }
 
     private var probeHost: String {
-        let host = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = activeHostTarget
         return host.isEmpty ? defaultRemoteHost : host
     }
 

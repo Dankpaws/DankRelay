@@ -34,7 +34,7 @@ func session(_ verify: Bool, host: String = defaultRemoteHost, av1: Bool = false
     task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
     let ssh = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5",
-               "-o", "ServerAliveCountMax=2", "-o","IPQoS=lowdelay", host]
+               "-o", "ServerAliveCountMax=2", "-o","IPQoS=lowdelay", "--", host]
     let script = verify ? ".local/share/dankrelay/preview1/stream.py" :
         (remoteScriptPath ?? ".local/share/dankrelay/\(isPlasma ? "plasma1" : "desktop1")/desktop.py")
     task.arguments = ssh + ["python3", script]
@@ -58,7 +58,7 @@ func session(_ verify: Bool, host: String = defaultRemoteHost, av1: Bool = false
     }
     task.standardInput = Pipe()
     task.standardOutput = Pipe()
-    task.standardError = FileHandle.nullDevice
+    task.standardError = Pipe()
     return task
 }
 
@@ -75,16 +75,18 @@ private func readLine(_ handle: FileHandle) throws -> String {
     throw Failure("Oversized bootstrap header")
 }
 
-func run(_ task: Process, _ canvas: Canvas, tryQuic: Bool = false,
+func run(_ task: Process, _ canvas: Canvas, tryQuic: Bool = false, log: StderrRingBuffer = StderrRingBuffer(),
          onTransport: ((QuicSession?) -> Void)? = nil, present: () throws -> Void) throws {
     let pipe = (task.standardOutput as! Pipe).fileHandleForReading
     try task.run()
+    log.drain(task.standardError as! Pipe)
     var quic: QuicSession?
     defer {
         quic?.close()
         if task.isRunning { task.terminate() }
         try? pipe.close()
         task.waitUntilExit()
+        log.recordExit(task)
     }
     if tryQuic {
         let boot = try readLine(pipe)
@@ -595,6 +597,13 @@ private extension PerformanceHUD {
 }
 
 final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDelegate {
+    let health = HealthPillView(labelWithString: "")
+    let retryNowButton = NSButton(title: "Retry Now", target: nil, action: nil)
+    var countdown: Timer?
+    var sessionLog = StderrRingBuffer()
+    var sessionMessage = ""
+    var lastIssue: ConnectionDiagnostic?
+    lazy var diagnostics = DiagnosticsWindowController(viewer: self)
     let hud=PerformanceHUD(labelWithString:"")
     var showHUD=CommandLine.arguments.contains("--hud")
     private var presenter:FramePresenter?
@@ -633,9 +642,14 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     var fullScreen = false
     // With nothing above or over the opaque Metal layer, macOS can scan it
     // out directly in full screen instead of compositing it first.
+    var activeHostTarget: String {
+        (currentHost?.sshTarget ?? defaultRemoteHost).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     func updateBar() {
         let hide=fullScreen && renderer != nil
         sessionBar.isHidden = hide
+        retryNowButton.isHidden = hide || retry == nil
+        health.isHidden = hide || (renderer == nil && retry == nil)
         updateSessionChrome()
         (hide ? barTop : fullTop).isActive=false
         (hide ? fullTop : barTop).isActive=true
@@ -803,6 +817,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         let end = appMenu.addItem(withTitle:"End Linux Session…",action:#selector(endSession),keyEquivalent:"")
         end.target = self
         appMenu.addItem(.separator())
+        installDiagnosticsMenu(appMenu)
         let shortcuts = appMenu.addItem(withTitle:"Keyboard Shortcuts…",action:#selector(showShortcuts),keyEquivalent:"")
         shortcuts.target = self
         let updates = UpdateManager.shared
@@ -862,6 +877,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             item.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(item)
         }
+        installHealthPill()
         root.addSubview(hud)
         hud.translatesAutoresizingMaskIntoConstraints=false
         NSLayoutConstraint.activate([
@@ -884,7 +900,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         if !testing && !latencyTest && !CommandLine.arguments.contains(where: {
             ["--hud-test", "--latency-test", "--verify"].contains($0)
         }) {
-            updates.host = { [weak self] in self?.hostField.stringValue ?? "" }
+            updates.host = { [weak self] in self?.activeHostTarget ?? "" }
             UpdateManager.shared.startSchedule()
         }
         if CommandLine.arguments.contains("--hud-test") {
@@ -1015,6 +1031,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         alert.informativeText = """
         ⌃⌥G   Capture / release mouse for 3D games
         ⌃⌥F   Toggle full screen
+        ⌃⌥D   Diagnostics & Health
         ⌃⌥H   Show / hide performance overlay
         ⌃⌥R   Force desktop refresh (IDR)
         ⌘C/V  Two-way clipboard sync with Linux
@@ -1034,18 +1051,18 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         let delay=min(10.0,pow(2.0,Double(failures)))
         failures+=1
         let work=DispatchWorkItem { [weak self] in
-            self?.retry=nil
+            self?.clearRecovery()
             self?.connect()
         }
         retry=work
-        status.stringValue="\(reason). Reconnecting…"
+        showRecovery(reason, delay: delay)
         DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
         return true
     }
     @objc func toggle() {
         if let work=retry {
             work.cancel()
-            retry=nil
+            clearRecovery()
             status.stringValue="Disconnected"
             updateBar()
             return
@@ -1058,6 +1075,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             presenter=nil
             active = nil; renderer = nil
             hud.disconnect()
+            health.reset()
             screen.isHidden = true
             status.stringValue = "Disconnected"
             updateBar()
@@ -1066,7 +1084,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         failures=0
         connect()
     }
-    func connect(afterProbe: Bool = false) {
+    func connect(afterProbe: Bool = false, sshOnly: Bool = false) {
         connectedAt=0
         let remoteHost = currentHost?.sshTarget ?? defaultRemoteHost
         guard !remoteHost.isEmpty else {
@@ -1085,7 +1103,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         }
         let (targetW, targetH) = targetResolution(overrides?.resolutionMode)
         let useAV1 = overrides?.preferAV1 ?? preferAV1
-        let useQuic = (overrides?.preferQUIC ?? preferQUIC) && !panelCheck && !latencyTest &&
+        let useQuic = !sshOnly && (overrides?.preferQUIC ?? preferQUIC) && !panelCheck && !latencyTest &&
             !CommandLine.arguments.contains("--ssh")
         let maxBitrateMbps = min(100, max(1, overrides?.maxBitrateMbps ?? self.maxBitrateMbps))
         let desktop = currentHost?.desktopEnvironment
@@ -1094,6 +1112,10 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         let useHistory = useAudio && !testing
         let task = session(false, host: remoteHost, av1: useAV1, quic: useQuic,
                            width: targetW, height: targetH, desktop: desktop)
+        let log = StderrRingBuffer()
+        sessionLog = log
+        sessionMessage = ""
+        lastIssue = nil
         let initiallyMuted=muted
         let interactive = !panelCheck && !latencyTest && !testing
         let frames=FramePresenter { [weak self] frame in
@@ -1139,7 +1161,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                 var attached=false
                 let until=ProcessInfo.processInfo.systemUptime+180
                 let initialCmd = "\(useAV1 ? "V1" : "V0")\nG\(targetW) \(targetH)\nM\(maxBitrateMbps * 1_000_000)\n"
-                try run(task, canvas, tryQuic: useQuic, onTransport: { q in
+                try run(task, canvas, tryQuic: useQuic, log: log, onTransport: { q in
                     activeQuic = q
                     let view = self.screen
                     if let q {
@@ -1162,11 +1184,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                         if !attached {
                             self.renderer = display
                             self.connectedAt=ProcessInfo.processInfo.systemUptime
-                            if useHistory {
-                                self.hud.report = { [weak self,weak canvas] fields in
-                                    self?.screen.sendHistory(fields+[canvas?.audio?.takeDrops() ?? 0])
-                                }
-                            }
+                            let fallback = useQuic && activeQuic == nil
+                            self.monitorHealth(canvas, fallback: fallback)
                             self.hud.show(self.showHUD)
                             self.screen.isHidden = false
                             self.updateBar()
@@ -1176,7 +1195,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                                 self.screen.attach(input)
                             }
                             self.window.makeFirstResponder(self.screen)
-                            self.status.stringValue = "GPU Desktop  ·  ⌃⌥G to capture mouse"
+                            self.status.stringValue = fallback ? "QUIC unavailable · Switched to SSH" : "GPU Desktop  ·  ⌃⌥G to capture mouse"
                         }
                         if let sample { self.screen.sendPanelSample(sample) }
                         self.present(frame)
@@ -1189,17 +1208,22 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             }
             frames.cancel()
             let message = result, lost = dropped
+            let issue = ConnectionDiagnostic.classify(log.snapshot(afterExit: true) + "\n" + message,
+                                                      exitCode: log.exitCode, host: remoteHost)
             DispatchQueue.main.async {
                 guard self.active === task else { return }
                 self.screen.attach(nil)
                 self.presenter=nil
                 self.renderer = nil
                 self.hud.disconnect()
+                self.health.reset()
                 self.screen.isHidden = true
                 self.active = nil
                 self.status.stringValue = message
-                if lost { _ = self.reconnect(message) }
                 self.updateBar()
+                guard lost, !self.testing, !panelCheck, !latencyTest else { return }
+                self.sessionMessage = message
+                self.handleFailure(issue)
             }
         }
     }

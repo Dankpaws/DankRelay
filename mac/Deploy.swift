@@ -46,7 +46,7 @@ private final class DeployAssistant: NSObject, NSTextFieldDelegate {
 
     func present() {
         host.placeholderString = "user@linux-host"
-        host.stringValue = viewer.hostField.stringValue
+        host.stringValue = viewer.activeHostTarget
         host.delegate = self
         desktop.addItems(withTitles: ["KDE Plasma (Recommended)", "IceWM (Lightweight)"])
         desktop.selectItem(at: plasma ? 0 : 1)
@@ -215,7 +215,15 @@ private final class DeployAssistant: NSObject, NSTextFieldDelegate {
         } else if success {
             UserDefaults.standard.set(address, forKey: "RemoteHost")
             UserDefaults.standard.set(selectedDE, forKey: "RemoteDesktop")
-            viewer.hostField.stringValue = address
+            let env: DesktopEnvironment = selectedDE == "plasma" ? .plasma : .icewm
+            if let existing = viewer.hub?.store.hosts.first(where: { $0.sshTarget == address && $0.desktopEnvironment == env }) {
+                viewer.currentHost = existing
+            } else {
+                let profile = HostProfile(displayName: address, sshTarget: address, desktopEnvironment: env)
+                viewer.hub?.store.save(profile)
+                viewer.hub?.reload()
+                viewer.currentHost = profile
+            }
             mark(4, true)
             status.stringValue = "3. Done. Host saved."
             install.isHidden = true
