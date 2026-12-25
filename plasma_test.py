@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 
 import av
 import numpy as np
@@ -50,6 +51,8 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root, \
                 canvas=frame.to_ndarray(format="bgr24")
                 video+=1
             else:
+                if kind==b"Z":
+                    data=zlib.decompress(data)
                 canvas[y:y+h,x:x+w]=np.frombuffer(data,np.uint8).reshape(h,w,4)[:,:,:3]
             for color in [(24,112,180),(122,86,120)]:
                 if np.max(np.abs(canvas[700,1580,::-1].astype(int)-color))<=5:

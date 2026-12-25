@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess as sp
 import tempfile
 import time
+import zlib
 import av
 import numpy as np
 
@@ -66,6 +67,9 @@ def verify(stream, times, size):
         x, y, w, h, n = map(int, fields)
         payload = stream.read(n)
         assert len(payload) == n
+        if kind == b"Z":
+            payload = zlib.decompress(payload)
+            kind = b"T"
         if kind == b"V":
             frame, = decoder.decode(av.Packet(payload))
             assert (frame.width, frame.height, frame.colorspace) == (3440, 1440, 1)

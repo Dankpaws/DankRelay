@@ -27,7 +27,7 @@ bench: probe draw.ptx
 .PHONY: check bench bench-dma
 
 terminal: probe.c display.c terminal.c input.c display.h gpu.h
-	$(CC) $(CPPFLAGS) -I$(PREFIX)/include -I$(PREFIX)/include/wlroots-0.20 -I$(PREFIX)/include/pixman-1 -I$(PREFIX)/include/libdrm $(CFLAGS) -DAPP_TEST -DWLR_USE_UNSTABLE -Wno-unused-function $(filter %.c,$^) -L$(PREFIX)/lib64 -Wl,-rpath-link,$(PREFIX)/lib64 -o $@ -lwlroots-0.20 -l:libwayland-server.so.0 -l:libpixman-1.so.0 -lcuda -lnvidia-encode -l:libEGL.so.1 -l:libGL.so.1 -l:libgbm.so.1 -l:libxkbcommon.so.0 -lm
+	$(CC) $(CPPFLAGS) -I$(PREFIX)/include -I$(PREFIX)/include/wlroots-0.20 -I$(PREFIX)/include/pixman-1 -I$(PREFIX)/include/libdrm $(CFLAGS) -DAPP_TEST -DWLR_USE_UNSTABLE -Wno-unused-function $(filter %.c,$^) -L$(PREFIX)/lib64 -Wl,-rpath-link,$(PREFIX)/lib64 -o $@ -lwlroots-0.20 -l:libwayland-server.so.0 -l:libpixman-1.so.0 -lcuda -lnvidia-encode -l:libEGL.so.1 -l:libGL.so.1 -l:libgbm.so.1 -l:libxkbcommon.so.0 -lm -lz
 .PHONY: check-terminal
 check-sparse:
 	@set -e; bin=$$(mktemp ./sparse-test.XXXXXX); trap 'rm -f "$$bin"' EXIT; \
@@ -38,6 +38,6 @@ check-terminal: terminal
 	PREFIX=$(PREFIX) python3 terminal_test.py
 check-encoder:
 	@set -e; bin=$$(mktemp ./encoder-test.XXXXXX); trap 'rm -f "$$bin"' EXIT; \
-	$(CC) $(CPPFLAGS) -I$(PREFIX)/include $(CFLAGS) -Wno-unused-function -DAPP_TEST encoder_test.c -o "$$bin" -l:libwayland-server.so.0 -lcuda; \
+	$(CC) $(CPPFLAGS) -I$(PREFIX)/include $(CFLAGS) -Wno-unused-function -DAPP_TEST encoder_test.c -o "$$bin" -l:libwayland-server.so.0 -lcuda -lz; \
 	"$$bin"
 .PHONY: check-encoder

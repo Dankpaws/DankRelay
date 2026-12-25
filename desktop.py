@@ -728,6 +728,8 @@ def start(tmp, children, test=False, audit=None):
         env["DR_AV1_8BIT"]=os.environ["DR_AV1_8BIT"]
     if os.environ.get("DR_SETTLE")=="0" or (test and "--baseline" in sys.argv):
         env["DR_SETTLE"]="0"
+    if os.environ.get("DR_TILE_ZLIB")=="0":
+        env["DR_TILE_ZLIB"]="0"
     # Apps and the encoder follow the compositor's card.
     if os.environ.get("DR_RENDER_NODE"):
         env["DR_RENDER_NODE"]=os.environ["DR_RENDER_NODE"]
