@@ -154,6 +154,7 @@ class UpdaterTests(unittest.TestCase):
         mac = self.home / "mac"
         mac.mkdir()
         shutil.copy(REPO / "mac/build.sh", mac)
+        shutil.copytree(REPO / "mac/icon", mac / "icon")
         for name in ("LICENSE", "updater.py"):
             shutil.copy(REPO / name, self.home)
         for tool in ("xcrun", "codesign", "plutil"):

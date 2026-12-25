@@ -30,7 +30,7 @@ class DeployTest(ScriptCase):
         build = (ROOT / "mac/build.sh").read_text()
         self.assertIn("Deploy.swift", build)
         self.assertIn("deploy-files.txt", build)
-        self.assertIn("Setup New Linux Host…", (ROOT / "mac/main.swift").read_text())
+        self.assertIn("Setup New Linux Host…", (ROOT / "mac/Menus.swift").read_text())
         self.assertTrue((ROOT / "mac/Deploy.swift").is_file())
         for file in (ROOT / "deploy-files.txt").read_text().splitlines():
             self.assertTrue((ROOT / file).is_file(), file)

@@ -1,5 +1,5 @@
-import AppKit
 import Network
+import SwiftUI
 import VideoToolbox
 
 struct AutoTuneSettings {
@@ -103,7 +103,7 @@ private struct LinkProbe {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let caps = try decoder.decode(Host.self, from: line())
-        progress("2 of 4   Latency & Jitter")
+        progress("Measuring latency…")
         func now() -> Double { ProcessInfo.processInfo.systemUptime }
         var samples = [Double]()
         let start = now()
@@ -120,7 +120,7 @@ private struct LinkProbe {
         let deviations = samples.map { abs($0 - rtt) }.sorted()
         let jitter = deviations[Int(ceil(Double(samples.count) * 0.95)) - 1]
 
-        progress("3 of 4   Bandwidth Throughput")
+        progress("Measuring bandwidth…")
         try input.write(contentsOf: Data("download\n".utf8))
         var bytes = 0
         var first: Double?
@@ -135,7 +135,7 @@ private struct LinkProbe {
         }
         guard let first, now() > first else { throw Failure("Empty bandwidth test") }
         let mbps = Double(bytes) * 8e-6 / (now() - first)
-        progress("4 of 4   QUIC Reachability")
+        progress("Looking for the fastest route…")
         try input.write(contentsOf: Data("udp\n".utf8))
         let offer = try decoder.decode(Offer.self, from: line())
         let metrics: [String: Any] = [
@@ -152,51 +152,84 @@ private struct LinkProbe {
     }
 }
 
-final class LinkProbeWindowController: NSWindowController {
+private struct LinkReport: View {
+    @ObservedObject var test: LinkProbeWindowController
+    let host: String
+    private func fact(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 20, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func size(_ mode: String) -> String {
+        ["auto": "Match display", "hidpi": "HiDPI"][mode] ?? mode.replacingOccurrences(of: "x", with: " × ")
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Connection Test").font(.system(size: 17, weight: .semibold))
+            Text(host).font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 3)
+            Group {
+                if let value = test.result {
+                    let p = value.profile
+                    VStack(spacing: 22) {
+                        HStack(alignment: .top) {
+                            fact("Bandwidth", "\(Int(value.mbps.rounded())) Mb/s")
+                            fact("Latency", String(format: "%.1f ms", value.rttMs))
+                            fact("Jitter", String(format: "%.1f ms", value.jitterMs))
+                        }
+                        Divider()
+                        HStack(alignment: .top) {
+                            fact("Video", p.codec.uppercased())
+                            fact("Transport", p.transport.uppercased())
+                            fact("Bitrate", "\(p.maxBitrateMbps) Mb/s")
+                        }
+                        HStack { fact("Resolution", size(p.resolutionMode)) }
+                    }
+                    .help(p.reasons.joined(separator: "\n"))
+                } else {
+                    VStack(spacing: 14) {
+                        if test.problem == nil { ProgressView().controlSize(.small) }
+                        Text(test.problem ?? test.step).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .frame(height: 210)
+            HStack {
+                Spacer()
+                Button("Close", role: .cancel) { test.dismissProbe() }.keyboardShortcut(.cancelAction)
+                if test.result != nil {
+                    Button("Use These Settings") { test.acceptProfile() }.keyboardShortcut(.defaultAction)
+                }
+            }
+            .controlSize(.large)
+        }
+        .padding(24).frame(width: 440)
+        .preferredColorScheme(.dark)
+    }
+}
+
+// Runs the link test. Asked for from the menu it shows a sheet; before a first
+// connection the desktop window shows its progress instead.
+final class LinkProbeWindowController: ObservableObject {
     private let task = Process()
-    private let stage = NSTextField(labelWithString: "1 of 4   Host Capabilities")
-    private let spinner = NSProgressIndicator()
-    private let apply = NSButton(title: "Apply Auto Profile", target: nil, action: nil)
-    private var result: LinkProbeResult?
+    private var sheet: NSWindow?
+    @Published fileprivate var step = "Checking the machine…"
+    @Published fileprivate var problem: String?
+    @Published fileprivate var result: LinkProbeResult?
     private var completion: ((Bool, LinkProbeResult?) -> Void)?
 
-    init(host: String) {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 368),
-                            styleMask: [.titled], backing: .buffered, defer: false)
-        panel.title = "Connection & Bandwidth Test · \(host)"
-        super.init(window: panel)
-        let root = panel.contentView!
-        stage.frame = NSRect(x: 24, y: 288, width: 492, height: 58)
-        stage.font = .systemFont(ofSize: 15, weight: .semibold)
-        stage.maximumNumberOfLines = 3
-        stage.lineBreakMode = .byWordWrapping
-        root.addSubview(stage)
-        spinner.isDisplayedWhenStopped = false
-        spinner.style = .spinning
-        spinner.frame = NSRect(x: 254, y: 168, width: 32, height: 32)
-        root.addSubview(spinner)
-        let close = NSButton(title: "Cancel", target: self, action: #selector(dismissProbe))
-        close.keyEquivalent = "\u{1b}"
-        close.frame = NSRect(x: 18, y: 14, width: 106, height: 34)
-        root.addSubview(close)
-        apply.target = self
-        apply.action = #selector(acceptProfile)
-        apply.isHidden = true
-        apply.frame = NSRect(x: 332, y: 14, width: 190, height: 34)
-        root.addSubview(apply)
-    }
-
-    required init?(coder: NSCoder) { fatalError("Programmatic sheet") }
-
-    func begin(on parent: NSWindow, host: String, automatic: Bool,
+    func begin(on parent: NSWindow, host: String, automatic: Bool, progress: @escaping (String) -> Void,
                completion: @escaping (Bool, LinkProbeResult?) -> Void) {
         self.completion = completion
-        if automatic {
-            apply.title = "Skip Test & Connect"
-            apply.isHidden = false
+        if automatic { progress(step) }
+        else {
+            let panel = NSWindow(contentViewController: NSHostingController(rootView: LinkReport(test: self, host: host)))
+            panel.appearance = NSAppearance(named: .darkAqua)
+            sheet = panel
+            parent.beginSheet(panel)
         }
-        parent.beginSheet(window!)
-        spinner.startAnimation(nil)
         let display = parent.screen ?? NSScreen.main
         let probe = LinkProbe(width: Int(display?.frame.width ?? 1920),
                               height: Int(display?.frame.height ?? 1080),
@@ -225,12 +258,12 @@ final class LinkProbeWindowController: NSWindowController {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let value = try probe.run(process) { message in
-                    DispatchQueue.main.async { [weak self] in self?.stage.stringValue = message }
+                    DispatchQueue.main.async { [weak self] in self?.report(message, automatic ? progress : nil) }
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.completion != nil else { return }
                     self.result = value
-                    if automatic { self.acceptProfile() } else { self.showCards(value) }
+                    if automatic { self.acceptProfile() }
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in self?.failed(error, automatic: automatic) }
@@ -238,71 +271,39 @@ final class LinkProbeWindowController: NSWindowController {
         }
     }
 
+    private func report(_ message: String, _ progress: ((String) -> Void)?) {
+        guard completion != nil else { return }
+        step = message
+        progress?(message)
+    }
     private func failed(_ error: Error, automatic: Bool) {
-        spinner.stopAnimation(nil)
         if automatic { acceptProfile() }
-        else { stage.stringValue = "Test unavailable. " + error.localizedDescription }
+        else { problem = "The test could not run. " + error.localizedDescription }
     }
 
-    private func showCards(_ value: LinkProbeResult) {
-        spinner.stopAnimation(nil)
-        spinner.isHidden = true
-        let p = value.profile
-        stage.stringValue = value.gpuName
-        let resolution = ["auto": "Native 1×", "hidpi": "HiDPI", "1920x1080": "1080p"][p.resolutionMode] ?? p.resolutionMode
-        let cards = [
-            ("Throughput", String(format: "%.1f Mbps", value.mbps)),
-            ("RTT / p95 jitter", String(format: "%.1f / %.1f ms", value.rttMs, value.jitterMs)),
-            ("Transport", p.transport.uppercased()), ("Codec", p.codec.uppercased()),
-            ("Bitrate & resolution", "\(p.maxBitrateMbps) Mbps · \(resolution)"),
-            ("Quality tier", p.qualityTier)
-        ]
-        for (i, card) in cards.enumerated() {
-            let box = NSBox(frame: NSRect(x: CGFloat(24 + 252 * (i % 2)), y: CGFloat(222 - 81 * (i / 2)),
-                                          width: 240, height: 73))
-            box.boxType = .custom
-            box.cornerRadius = 9
-            box.fillColor = .controlBackgroundColor
-            box.borderColor = .separatorColor
-            box.contentViewMargins = .zero
-            box.toolTip = p.reasons.joined(separator: "\n")
-            let label = NSTextField(labelWithString: card.0)
-            label.textColor = .secondaryLabelColor
-            label.frame = NSRect(x: 12, y: 40, width: 216, height: 20)
-            let number = NSTextField(labelWithString: card.1)
-            number.font = .systemFont(ofSize: 17, weight: .semibold)
-            number.frame = NSRect(x: 12, y: 11, width: 216, height: 25)
-            box.contentView?.addSubview(label)
-            box.contentView?.addSubview(number)
-            window?.contentView?.addSubview(box)
-        }
-        apply.isHidden = false
-        apply.keyEquivalent = "\r"
-    }
-
-    @objc private func dismissProbe() { finish(false) }
-    @objc private func acceptProfile() { finish(true) }
+    @objc func dismissProbe() { finish(false) }
+    @objc func acceptProfile() { finish(true) }
 
     private func finish(_ accepted: Bool) {
         if task.isRunning { task.terminate() }
-        if let panel = window { panel.sheetParent?.endSheet(panel) }
+        if let sheet { sheet.sheetParent?.endSheet(sheet) }
         let callback = completion
         completion = nil
         callback?(accepted, result)
     }
 }
 
-extension Viewer {
+@MainActor extension Viewer {
     func installAutoMenu(_ menu: NSMenu, _ codec: NSMenuItem, _ transport: NSMenuItem) {
         autoTune.codecItem = codec
         autoTune.transportItem = transport
         let index = menu.index(of: codec)
-        let mode = menu.insertItem(withTitle: "Auto Mode (Recommended)", action: #selector(toggleAuto),
+        let mode = menu.insertItem(withTitle: "Tune Automatically", action: #selector(toggleAuto),
                                    keyEquivalent: "", at: index)
         mode.target = self
         mode.state = autoTune.settings.autoMode ? .on : .off
         autoTune.modeItem = mode
-        let reset = menu.insertItem(withTitle: "Reset to Auto (Recommended)", action: #selector(resetAuto),
+        let reset = menu.insertItem(withTitle: "Reset to Automatic", action: #selector(resetAuto),
                                     keyEquivalent: "", at: index + 1)
         reset.target = self
         let test = menu.insertItem(withTitle: "Run Connection Test…", action: #selector(testLink),
@@ -345,24 +346,30 @@ extension Viewer {
         } else if active != nil {
             runProbe(probeHost, automatic: true)
         } else {
-            status.stringValue = "Auto will test the link on connect"
+            status.stringValue = "The connection will be tested the next time you connect"
         }
     }
 
     @objc private func testLink() {
         guard !probeHost.isEmpty else {
-            status.stringValue = "Enter an SSH host to test"
+            status.stringValue = "Add a machine to test"
             return
         }
         runProbe(probeHost, automatic: false)
     }
 
     func runProbe(_ host: String, automatic: Bool) {
-        guard window.attachedSheet == nil, autoTune.sheet == nil else { return }
         let connecting = automatic && active == nil
-        let sheet = LinkProbeWindowController(host: host)
-        autoTune.sheet = sheet
-        sheet.begin(on: window, host: host, automatic: automatic) { [weak self] accepted, result in
+        guard autoTune.sheet == nil, automatic || front.attachedSheet == nil else {
+            if connecting { connect(afterProbe: true) }
+            return
+        }
+        if automatic && !connecting { status.stringValue = "Testing the connection…" }
+        let test = LinkProbeWindowController()
+        autoTune.sheet = test
+        test.begin(on: automatic ? window : front, host: host, automatic: automatic, progress: { [weak self] step in
+            if connecting { self?.cover(.tuning(step)) }
+        }) { [weak self] accepted, result in
             guard let self else { return }
             self.autoTune.sheet = nil
             guard accepted else { return }

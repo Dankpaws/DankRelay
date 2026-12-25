@@ -596,10 +596,10 @@ private extension PerformanceHUD {
     var latestVideoCodec: String? { codec.isEmpty ? nil : codec.components(separatedBy: " · ").first }
 }
 
-final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDelegate {
-    let health = HealthPillView(labelWithString: "")
-    let retryNowButton = NSButton(title: "Retry Now", target: nil, action: nil)
-    var countdown: Timer?
+@MainActor final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDelegate {
+    let health = SessionHealth()
+    let sessionUI = SessionModel()
+    let status = StatusLine()
     var sessionLog = StderrRingBuffer()
     var sessionMessage = ""
     var lastIssue: ConnectionDiagnostic?
@@ -610,7 +610,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     var pendingReceipt:Double?
     @objc func toggleHUD(_ item:NSMenuItem) {
         showHUD.toggle()
-        sessionBar.sync(self)
+        sessionUI.showHUD = showHUD
         item.state=showHUD ? .on : .off
         if hud.report != nil { hud.isHidden = !showHUD }
         else { hud.show(showHUD && renderer != nil) }
@@ -618,7 +618,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     var muted=false
     @objc func toggleMute(_ item:NSMenuItem) {
         muted.toggle()
-        sessionBar.sync(self)
+        sessionUI.muted = muted
         item.state=muted ? .on : .off
         renderer?.canvas.audio?.setMuted(muted)
     }
@@ -626,37 +626,37 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     var window: NSWindow!
     let screen = RemoteScreen()
     let gamepad = GamepadBridge()
-    let sessionBar = SessionBar()
-    var status: NSTextField { sessionBar.status }
-    var hub: HubView?
+    var hub: HubModel?
+    var hubWindow: NSWindow?
+    var hubObserver: Any?
+    var coverView: NSView?
+    var toastView: NSView?
+    var toastEnd: DispatchWorkItem?
+    var muteItem: NSMenuItem?
+    var overlayItem: NSMenuItem?
     var currentHost: HostProfile?
+    // The last picture of a dropped connection, shown dimmed while reconnecting.
+    var frozen: Renderer?
+    var quitting = false
     var sessionCodec: String? { hud.latestVideoCodec }
     var hubShortcut: Any?
     var active: Process?
     var renderer: Renderer?
     let testing = CommandLine.arguments.contains("--window-test")
+    private(set) lazy var interactive = !testing && !latencyTest && !CommandLine.arguments.contains("--hud-test")
     var attempts = 0, draws = 0
     var retry: DispatchWorkItem?
     var failures = 0, connectedAt = 0.0
-    var barTop: NSLayoutConstraint!, fullTop: NSLayoutConstraint!
     var fullScreen = false
-    // With nothing above or over the opaque Metal layer, macOS can scan it
-    // out directly in full screen instead of compositing it first.
     var activeHostTarget: String {
         (currentHost?.sshTarget ?? defaultRemoteHost).trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    func updateBar() {
-        let hide=fullScreen && renderer != nil
-        sessionBar.isHidden = hide
-        retryNowButton.isHidden = hide || retry == nil
-        health.isHidden = hide || (renderer == nil && retry == nil)
-        updateSessionChrome()
-        (hide ? barTop : fullTop).isActive=false
-        (hide ? fullTop : barTop).isActive=true
-        // Sync off only helps, and is only used, when the layer owns the screen.
-        if !latencyTest, let layer=screen.layer as? CAMetalLayer {
-            layer.displaySyncEnabled = !(noSync || (hide && fastFullScreen))
-        }
+    // With nothing over the opaque Metal layer, macOS can scan it out directly
+    // in full screen instead of compositing it first. Sync off only helps, and
+    // is only used, when the layer owns the screen.
+    func updateSync() {
+        guard !latencyTest, let layer=screen.layer as? CAMetalLayer else { return }
+        layer.displaySyncEnabled = !(noSync || (fullScreen && renderer != nil && fastFullScreen))
     }
     var fastFullScreen = UserDefaults.standard.object(forKey:"FastFullScreen") as? Bool ?? false
     let autoTune = AutoTuneManager()
@@ -727,113 +727,12 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         fastFullScreen.toggle()
         UserDefaults.standard.set(fastFullScreen,forKey:"FastFullScreen")
         item.state=fastFullScreen ? .on : .off
-        updateBar()
+        updateSync()
     }
-    func windowDidEnterFullScreen(_ notification: Notification) { fullScreen=true; updateBar() }
-    func windowWillExitFullScreen(_ notification: Notification) { fullScreen=false; updateBar() }
+    func windowDidEnterFullScreen(_ notification: Notification) { fullScreen=true; updateSync() }
+    func windowWillExitFullScreen(_ notification: Notification) { fullScreen=false; updateSync() }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let menu = NSMenu()
-        let appMenu = NSMenu()
-        let interactive = !testing && !latencyTest && !CommandLine.arguments.contains("--hud-test")
-        if interactive {
-            let home = appMenu.addItem(withTitle: "Show Connection Hub", action: #selector(showHub), keyEquivalent: "0")
-            home.target = self
-            // Register before RemoteScreen forwards Command shortcuts to Linux.
-            hubShortcut = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, self.window?.isKeyWindow == true, self.renderer != nil,
-                      event.charactersIgnoringModifiers == "0",
-                      event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return event }
-                self.showHub()
-                return nil
-            }
-        }
-        appMenu.addItem(withTitle: "Setup New Linux Host…", action: #selector(setupHost), keyEquivalent: "").target = self
-        appMenu.addItem(.separator())
-        if plasma || interactive {
-            let stats=appMenu.addItem(withTitle:"Show Performance Overlay",action:#selector(toggleHUD(_:)),keyEquivalent:"h")
-            sessionBar.overlayItem = stats
-            stats.target=self
-            stats.keyEquivalentModifierMask=[.control,.option]
-            stats.state=showHUD ? .on : .off
-            if useAudio || interactive {
-                let mute=appMenu.addItem(withTitle:"Mute Desktop Audio",action:#selector(toggleMute(_:)),keyEquivalent:"")
-                sessionBar.muteItem = mute
-                mute.target=self
-            }
-        }
-        if plasma {
-            screen.installShortcuts()
-            screen.notice = { [weak self] text in self?.status.stringValue=text }
-            let swap = appMenu.addItem(withTitle:"Swap Command and Control",action:#selector(swapKeys(_:)),keyEquivalent:"")
-            swap.target=self
-            swap.state = .on
-            let natScroll = appMenu.addItem(withTitle:"Natural Scrolling",action:#selector(toggleNaturalScroll(_:)),keyEquivalent:"")
-            natScroll.target=self
-            natScroll.state = screen.naturalScroll ? .on : .off
-            let refresh=appMenu.addItem(withTitle:"Refresh Desktop",action:#selector(refreshDesktop),keyEquivalent:"r")
-            refresh.target=self
-            refresh.keyEquivalentModifierMask=[.control,.option]
-            appMenu.addItem(.separator())
-        }
-        let av1Item=appMenu.addItem(withTitle:"Use AV1 Video",action:#selector(toggleAV1(_:)),keyEquivalent:"")
-        av1Item.target=self
-        av1Item.state=preferAV1 ? .on : .off
-        let quicItem=appMenu.addItem(withTitle:"Use QUIC Transport",action:#selector(toggleQUIC(_:)),keyEquivalent:"")
-        quicItem.target=self
-        quicItem.state=preferQUIC ? .on : .off
-        installAutoMenu(appMenu, av1Item, quicItem)
-        let resMenu = NSMenu(title: "Resolution")
-        for (title, mode) in [
-            ("Match Display (Auto)", ResolutionMode.auto),
-            ("Match Display (HiDPI 2×)", ResolutionMode.hidpi),
-            ("3440 × 1440 (Ultrawide)", ResolutionMode.uwqhd),
-            ("2560 × 1440 (QHD)", ResolutionMode.qhd),
-            ("1920 × 1080 (1080p)", ResolutionMode.fhd),
-        ] {
-            let m = resMenu.addItem(withTitle: title, action: #selector(selectResolution(_:)), keyEquivalent: "")
-            m.target = self
-            m.representedObject = mode.rawValue
-            m.state = (mode == resolutionMode) ? .on : .off
-            resolutionItems.append(m)
-        }
-        let resItem = appMenu.addItem(withTitle: "Resolution", action: nil, keyEquivalent: "")
-        resItem.submenu = resMenu
-        let brMenu = NSMenu(title: "Max Bitrate")
-        for mbps in [15, 30, 60, 100] {
-            let m = brMenu.addItem(withTitle: "\(mbps) Mb/s", action: #selector(selectBitrate(_:)), keyEquivalent: "")
-            m.target = self
-            m.tag = mbps
-            m.state = (mbps == maxBitrateMbps) ? .on : .off
-            bitrateItems.append(m)
-        }
-        let brItem = appMenu.addItem(withTitle: "Max Bitrate", action: nil, keyEquivalent: "")
-        brItem.submenu = brMenu
-        let fast=appMenu.addItem(withTitle:"Low-Latency Full Screen",action:#selector(toggleFast(_:)),keyEquivalent:"")
-        fast.target=self
-        fast.state=fastFullScreen ? .on : .off
-        let full=appMenu.addItem(withTitle:"Toggle Full Screen",action:#selector(NSWindow.toggleFullScreen(_:)),keyEquivalent:"f")
-        full.keyEquivalentModifierMask=[.control,.option]
-        appMenu.addItem(.separator())
-        let end = appMenu.addItem(withTitle:"End Linux Session…",action:#selector(endSession),keyEquivalent:"")
-        end.target = self
-        appMenu.addItem(.separator())
-        installDiagnosticsMenu(appMenu)
-        let shortcuts = appMenu.addItem(withTitle:"Keyboard Shortcuts…",action:#selector(showShortcuts),keyEquivalent:"")
-        shortcuts.target = self
-        let updates = UpdateManager.shared
-        let check = appMenu.addItem(withTitle: "Check for Updates…", action: #selector(UpdateManager.checkNow), keyEquivalent: "")
-        check.target = updates
-        let auto = appMenu.addItem(withTitle: "Automatically Check for Updates (12h)", action: #selector(UpdateManager.toggleAutomatic(_:)), keyEquivalent: "")
-        auto.target = updates
-        auto.state = updates.automatic ? .on : .off
-        appMenu.addItem(withTitle: "About DankRelay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit DankRelay", action: #selector(NSApplication.terminate(_:)),
-                        keyEquivalent: "q")
-        let item = NSMenuItem()
-        item.submenu = appMenu
-        menu.addItem(item)
-        NSApp.mainMenu = menu
+        installMenus()
         window = NSWindow(contentRect: NSRect(x:0,y:0,width:1100,height:516),
             styleMask:[.titled,.resizable,.closable,.miniaturizable], backing:.buffered, defer:false)
         window.title = plasma ? "DankRelay Plasma" : "DankRelay"
@@ -841,9 +740,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         window.delegate = self
         window.acceptsMouseMovedEvents = true
         screen.captureChanged = { [weak self] captured in
-            if let self { self.sessionBar.sync(self) }
-            self?.status.stringValue = captured ? "Mouse captured  ·  ⌃⌥G to release" :
-                "GPU Desktop  ·  ⌃⌥G to capture mouse"
+            self?.sessionUI.captured = captured
+            self?.status.stringValue = captured ? "Mouse captured  ·  ⌃⌥G to release" : "Mouse released"
         }
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width:520,height:300)
@@ -858,7 +756,6 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             layer.maximumDrawableCount = 3
             if noSync { layer.displaySyncEnabled = false }
         }
-        if interactive { sessionBar.configure(self) }
         gamepad.onLine = { [weak self] line in self?.screen.sendGamepad(line) }
         gamepad.start()
         let root = window.contentView!
@@ -873,11 +770,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         hud.layer?.backgroundColor=NSColor.black.withAlphaComponent(0.78).cgColor
         hud.layer?.cornerRadius=6
         hud.alignment = .center
-        for item in [screen,sessionBar] as [NSView] {
-            item.translatesAutoresizingMaskIntoConstraints = false
-            root.addSubview(item)
-        }
-        installHealthPill()
+        screen.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(screen)
         root.addSubview(hud)
         hud.translatesAutoresizingMaskIntoConstraints=false
         NSLayoutConstraint.activate([
@@ -885,27 +779,22 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             hud.trailingAnchor.constraint(equalTo:screen.trailingAnchor,constant:-10),
             hud.widthAnchor.constraint(equalToConstant:340),
             hud.heightAnchor.constraint(equalToConstant:38),
-            sessionBar.topAnchor.constraint(equalTo: root.topAnchor),
-            sessionBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            sessionBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            sessionBar.heightAnchor.constraint(equalToConstant: 44),
+            screen.topAnchor.constraint(equalTo:root.topAnchor),
             screen.leadingAnchor.constraint(equalTo:root.leadingAnchor),
             screen.trailingAnchor.constraint(equalTo:root.trailingAnchor),
             screen.bottomAnchor.constraint(equalTo:root.bottomAnchor)])
-        barTop=screen.topAnchor.constraint(equalTo:sessionBar.bottomAnchor)
-        fullTop=screen.topAnchor.constraint(equalTo:root.topAnchor)
-        barTop.isActive=true
-        if interactive { installHub(in: root) }
+        if interactive {
+            installSession(in: root)
+            installHub()
+        }
         window.center()
-        if !testing && !latencyTest && !CommandLine.arguments.contains(where: {
-            ["--hud-test", "--latency-test", "--verify"].contains($0)
-        }) {
-            updates.host = { [weak self] in self?.activeHostTarget ?? "" }
+        if interactive {
+            UpdateManager.shared.host = { [weak self] in self?.activeHostTarget ?? "" }
             UpdateManager.shared.startSchedule()
         }
         if CommandLine.arguments.contains("--hud-test") {
             hud.verify()
-            if let item=appMenu.item(withTitle:"Show Performance Overlay") {
+            if let item=overlayItem {
                 toggleHUD(item)
                 hud.show(true)
                 root.layoutSubtreeIfNeeded()
@@ -946,9 +835,11 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             window.orderBack(nil)
             testConnection()
         } else {
-            window.makeKeyAndOrderFront(nil)
+            showHub()
             NSApp.activate(ignoringOtherApps:true)
-            if CommandLine.arguments.contains("--connect-now") { toggle() }
+            if CommandLine.arguments.contains("--connect-now"), HostProfile.validTarget(defaultRemoteHost), let hub {
+                open(hub.host(for: defaultRemoteHost))
+            }
         }
     }
     func testConnection() {
@@ -977,7 +868,10 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     private func present(_ frame:FrameUpdate) {
         renderer?.frame=frame
         let size=CGSize(width:frame.width,height:frame.height)
-        if screen.canvasSize != size { screen.canvasSize=size }
+        if screen.canvasSize != size {
+            screen.canvasSize=size
+            fitWindow()
+        }
         let tracking=showHUD || hud.report != nil
         if tracking {
             hud.record(frame)
@@ -987,7 +881,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         if tracking { pendingReceipt=nil }
     }
     func draw(in view: MTKView) {
-        guard let renderer, let drawable = view.currentDrawable else { return }
+        guard let renderer=renderer ?? frozen, let drawable = view.currentDrawable else { return }
         do {
             if showHUD || hud.report != nil, let receipt=pendingReceipt {
                 hud.track(drawable,received:receipt)
@@ -1027,22 +921,22 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     }
     @objc func showShortcuts() {
         let alert = NSAlert()
-        alert.messageText = "DankRelay Shortcuts & Controls"
+        alert.messageText = "Keyboard Shortcuts"
         alert.informativeText = """
-        ⌃⌥G   Capture / release mouse for 3D games
-        ⌃⌥F   Toggle full screen
-        ⌃⌥D   Diagnostics & Health
-        ⌃⌥H   Show / hide performance overlay
-        ⌃⌥R   Force desktop refresh (IDR)
-        ⌘C/V  Two-way clipboard sync with Linux
+        ⌘0   Show machines
+        ⌃⌥F   Full screen
+        ⌃⌥G   Capture or release the mouse
+        ⌃⌥H   Performance overlay
+        ⌃⌥R   Refresh the picture
+        ⌃⌥D   Diagnostics
 
-        Gamepads (PS5 DualSense, Xbox, Switch Pro) paired to macOS are forwarded automatically when /dev/uinput is accessible on Linux.
+        ⌘C and ⌘V share the clipboard with Linux. Game controllers paired with this Mac are passed through automatically.
         """
         alert.runModal()
     }
     @objc func refreshDesktop() { screen.refresh() }
     @objc func endSession() {
-        if let currentHost, renderer != nil { confirmEnd(currentHost) }
+        if let currentHost { confirmEnd(currentHost) }
     }
     // After a drop, try again with growing pauses for about five minutes.
     func reconnect(_ reason:String) -> Bool {
@@ -1051,7 +945,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         let delay=min(10.0,pow(2.0,Double(failures)))
         failures+=1
         let work=DispatchWorkItem { [weak self] in
-            self?.clearRecovery()
+            self?.retry=nil
             self?.connect()
         }
         retry=work
@@ -1060,35 +954,37 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         return true
     }
     @objc func toggle() {
-        if let work=retry {
-            work.cancel()
-            clearRecovery()
-            status.stringValue="Disconnected"
-            updateBar()
-            return
-        }
-        if let task = active {
-            gamepad.reset()
-            screen.attach(nil)
-            if task.isRunning { task.terminate() }
-            presenter?.cancel()
-            presenter=nil
-            active = nil; renderer = nil
-            hud.disconnect()
-            health.reset()
-            screen.isHidden = true
-            status.stringValue = "Disconnected"
-            updateBar()
-            return
-        }
+        if active != nil || retry != nil { stop(); return }
         failures=0
         connect()
     }
+    func stop() {
+        retry?.cancel()
+        retry=nil
+        autoTune.sheet?.dismissProbe()
+        failures=0
+        gamepad.reset()
+        screen.attach(nil)
+        presenter?.cancel()
+        presenter=nil
+        if let task=active, task.isRunning { task.terminate() }
+        active=nil; renderer=nil; frozen=nil
+        hud.disconnect()
+        health.reset()
+        screen.isHidden=true
+        status.quietly("Disconnected")
+        cover(nil)
+        linkChanged(nil)
+        updateSync()
+    }
     func connect(afterProbe: Bool = false, sshOnly: Bool = false) {
         connectedAt=0
+        presentWindow()
+        if failures == 0 { cover(.connecting) }
+        linkChanged(failures == 0 ? .connecting : .reconnecting)
         let remoteHost = currentHost?.sshTarget ?? defaultRemoteHost
         guard !remoteHost.isEmpty else {
-            status.stringValue = "Enter a valid SSH host"
+            status.quietly("Enter a valid SSH host")
             return
         }
         if (currentHost?.autoMode ?? true) && autoTune.settings.autoMode && !testing && !latencyTest && !panelCheck {
@@ -1102,6 +998,11 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             }
         }
         let (targetW, targetH) = targetResolution(overrides?.resolutionMode)
+        if interactive {
+            // Take the desktop's shape now rather than when its first frame lands.
+            screen.canvasSize = CGSize(width: targetW, height: targetH)
+            fitWindow()
+        }
         let useAV1 = overrides?.preferAV1 ?? preferAV1
         let useQuic = !sshOnly && (overrides?.preferQUIC ?? preferQUIC) && !panelCheck && !latencyTest &&
             !CommandLine.arguments.contains("--ssh")
@@ -1117,15 +1018,14 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         sessionMessage = ""
         lastIssue = nil
         let initiallyMuted=muted
-        let interactive = !panelCheck && !latencyTest && !testing
+        let buffered = !panelCheck && !latencyTest && !testing
         let frames=FramePresenter { [weak self] frame in
             guard let self, self.active === task else { return }
             self.present(frame)
         }
         presenter=frames
         active = task
-        status.stringValue = "Connecting to \(remoteHost)…"
-        updateBar()
+        status.quietly("Connecting to \(remoteHost)…")
         DispatchQueue.global(qos:.userInitiated).async { [self] in
             var result = "Desktop session ended"
             var dropped=false
@@ -1173,7 +1073,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                     }
                 }) {
                     let frame=FrameUpdate(canvas)
-                    if attached && interactive {
+                    if attached && buffered {
                         try frames.submit(frame)
                         return
                     }
@@ -1183,19 +1083,25 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                         guard self.active === task else { throw Failure("Disconnected") }
                         if !attached {
                             self.renderer = display
+                            self.frozen = nil
                             self.connectedAt=ProcessInfo.processInfo.systemUptime
                             let fallback = useQuic && activeQuic == nil
                             self.monitorHealth(canvas, fallback: fallback)
                             self.hud.show(self.showHUD)
                             self.screen.isHidden = false
-                            self.updateBar()
+                            self.updateSync()
+                            self.sessionUI.hasAudio = useAudio
+                            self.cover(nil)
+                            self.linkChanged(.live)
+                            if let host = self.currentHost { self.hub?.connected(host) }
                             if let q = activeQuic {
                                 self.screen.attachWriter(q.sendControl)
                             } else {
                                 self.screen.attach(input)
                             }
                             self.window.makeFirstResponder(self.screen)
-                            self.status.stringValue = fallback ? "QUIC unavailable · Switched to SSH" : "GPU Desktop  ·  ⌃⌥G to capture mouse"
+                            self.status.quietly("Connected")
+                            if fallback { self.status.stringValue = "QUIC unavailable, using SSH" }
                         }
                         if let sample { self.screen.sendPanelSample(sample) }
                         self.present(frame)
@@ -1214,14 +1120,27 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                 guard self.active === task else { return }
                 self.screen.attach(nil)
                 self.presenter=nil
+                // Keep the last picture for the hub and behind the reconnect message.
+                if self.interactive, self.renderer != nil {
+                    self.frozen = self.renderer
+                    if let host = self.currentHost {
+                        self.hub?.remember(self.snapshot(), of: host)
+                        self.sessionUI.glimpse = self.hub?.glimpses[host.id]
+                    }
+                }
                 self.renderer = nil
                 self.hud.disconnect()
                 self.health.reset()
-                self.screen.isHidden = true
+                self.screen.isHidden = self.frozen == nil
                 self.active = nil
-                self.status.stringValue = message
-                self.updateBar()
-                guard lost, !self.testing, !panelCheck, !latencyTest else { return }
+                self.status.quietly(message)
+                self.updateSync()
+                guard lost else {
+                    self.linkChanged(nil)
+                    self.cover(.ended(message))
+                    return
+                }
+                guard !self.testing, !panelCheck, !latencyTest else { return }
                 self.sessionMessage = message
                 self.handleFailure(issue)
             }
@@ -1229,6 +1148,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ notification: Notification) {
+        if interactive, let currentHost { hub?.remember(snapshot(), of: currentHost) }
+        quitting = true
         presenter?.cancel()
         if let hubShortcut { NSEvent.removeMonitor(hubShortcut) }
         screen.reset()
@@ -1250,9 +1171,11 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--swap-updat
 } else if CommandLine.arguments.contains("--verify") {
     do { try verify() } catch { print(error.localizedDescription); exit(1) }
 } else {
-    let app = NSApplication.shared
-    let delegate = Viewer()
-    app.setActivationPolicy(.regular)
-    app.delegate = delegate
-    app.run()
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        let delegate = Viewer()
+        app.setActivationPolicy(.regular)
+        app.delegate = delegate
+        app.run()
+    }
 }

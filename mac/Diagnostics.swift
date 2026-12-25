@@ -1,6 +1,7 @@
 import AppKit
 import Metal
 import QuartzCore
+import SwiftUI
 
 // Drain independently of the video pipe, including while SSH is starting up.
 final class StderrRingBuffer {
@@ -44,7 +45,7 @@ private func shellQuote(_ value: String) -> String {
     "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
 
-private func copyText(_ value: String) {
+func copyText(_ value: String) {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(value, forType: .string)
 }
@@ -54,8 +55,6 @@ struct ConnectionDiagnostic {
     let title: String
     let explanation: String
     let suggestedCommand: String?
-    var primaryAction: String { suggestedCommand == nil ? "Retry via SSH" : "Copy Fix Command" }
-    let secondaryAction = "Open Diagnostics"
 
     init(_ category: String, _ title: String, _ explanation: String, _ command: String? = nil) {
         self.category = category
@@ -105,67 +104,6 @@ struct ConnectionDiagnostic {
         }
         return .init("generic", "The desktop stopped streaming",
                      "Try an SSH-only connection or open Diagnostics to check Linux services and recent errors.")
-    }
-
-    func present(in viewer: Viewer) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = explanation + (suggestedCommand.map { "\n\n" + $0 } ?? "")
-        alert.addButton(withTitle: primaryAction)
-        alert.addButton(withTitle: secondaryAction)
-        alert.addButton(withTitle: "Close")
-        alert.beginSheetModal(for: viewer.window) { response in
-            if response == .alertFirstButtonReturn {
-                if let command = self.suggestedCommand { copyText(command) }
-                else { viewer.connect(sshOnly: true) }
-            } else if response == .alertSecondButtonReturn { viewer.openDiagnostics() }
-        }
-    }
-}
-
-final class HealthPillView: NSTextField {
-    private(set) var summary = "Disconnected"
-    private var lastRating = "Excellent"
-    private var lastColor = NSColor.systemGreen
-
-    func reset() {
-        isHidden = true
-        stringValue = ""
-        summary = "Disconnected"
-        lastRating = "Excellent"
-        lastColor = .systemGreen
-    }
-
-    private func display(_ label: String, _ color: NSColor, _ details: String) {
-        stringValue = "  " + label + "  "
-        textColor = color
-        layer?.backgroundColor = color.withAlphaComponent(0.14).cgColor
-        toolTip = details
-        summary = label + " · " + details
-    }
-
-    func reconnecting(_ reason: String) {
-        isHidden = false
-        display("Reconnecting", .systemRed, reason)
-    }
-
-    // HUD report contains elapsed ms, presentation count and P95 gap in µs.
-    func update(_ fields: [Int], canvas: Canvas, fallback: Bool) {
-        var details = "\(canvas.transport) · \(canvas.videoCodec) · Measuring…"
-        if fields.count >= 7, fields[0] > 0 {
-            let fps = Double(fields[4]) * 1000 / Double(fields[0])
-            let gap = Double(fields[6]) / 1000
-            // A static desktop sends few or no frames. Keep the last reliable rating.
-            if fields[4] >= 5 && gap >= 0 {
-                if gap > 100 { lastRating = "Degraded"; lastColor = .systemRed }
-                else if gap > 40 { lastRating = "Fair"; lastColor = .systemYellow }
-                else { lastRating = "Excellent"; lastColor = .systemGreen }
-            }
-            let timing = gap >= 0 ? String(format: "%.1f ms", gap) : "—"
-            details = "\(canvas.transport) · \(canvas.videoCodec) · \(Int(fps.rounded())) FPS · P95 frame gap \(timing)"
-        }
-        if fallback { details += "\n" + ConnectionDiagnostic.fallback.explanation }
-        display(lastRating, lastColor, details)
     }
 }
 
@@ -221,7 +159,10 @@ final class DiagnosticsWindowController: NSWindowController {
         let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 650, height: 560),
                              styleMask: [.titled, .resizable, .closable], backing: .buffered, defer: false)
         super.init(window: panel)
-        panel.title = "Diagnostics & Health"
+        panel.title = "Diagnostics"
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.titlebarAppearsTransparent = true
+        panel.backgroundColor = NSColor(Palette.ink)
         panel.isReleasedWhenClosed = false
         panel.minSize = NSSize(width: 450, height: 280)
         panel.collectionBehavior = .fullScreenAuxiliary
@@ -229,6 +170,9 @@ final class DiagnosticsWindowController: NSWindowController {
         let root = panel.contentView!
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        log.drawsBackground = false
         log.frame = root.bounds
         log.isEditable = false
         log.textContainerInset = NSSize(width: 14, height: 12)
@@ -327,37 +271,16 @@ final class DiagnosticsWindowController: NSWindowController {
     }
 }
 
-extension Viewer {
+@MainActor extension Viewer {
     @objc func openDiagnostics() {
         diagnostics.showWindow(nil)
         diagnostics.runChecks()
     }
 
     func installDiagnosticsMenu(_ menu: NSMenu) {
-        let item = menu.addItem(withTitle: "Diagnostics & Health…", action: #selector(openDiagnostics), keyEquivalent: "d")
+        let item = menu.addItem(withTitle: "Diagnostics…", action: #selector(openDiagnostics), keyEquivalent: "d")
         item.keyEquivalentModifierMask = [.control, .option]
         item.target = self
-    }
-
-    func installHealthPill() {
-        health.font = .systemFont(ofSize: 12, weight: .semibold)
-        health.alignment = .center
-        health.wantsLayer = true
-        health.layer?.cornerRadius = 8
-        health.reset()
-        retryNowButton.isHidden = true
-        retryNowButton.target = self
-        retryNowButton.action = #selector(retryImmediately)
-        status.lineBreakMode = .byTruncatingTail
-        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let root = window.contentView!
-        for view in [health, retryNowButton] as [NSView] {
-            root.addSubview(view)
-            view.translatesAutoresizingMaskIntoConstraints = false
-            view.centerYAnchor.constraint(equalTo: sessionBar.centerYAnchor).isActive = true
-        }
-        retryNowButton.trailingAnchor.constraint(equalTo: sessionBar.trailingAnchor, constant: -160).isActive = true
-        health.trailingAnchor.constraint(equalTo: retryNowButton.leadingAnchor, constant: -8).isActive = true
     }
 
     func monitorHealth(_ canvas: Canvas, fallback: Bool) {
@@ -378,34 +301,22 @@ extension Viewer {
         if !["host_key", "auth", "missing_host", "systemd", "gpu"].contains(issue.category),
            reconnect(issue.title) { return }
         failures = 0
-        status.stringValue = issue.title
-        issue.present(in: self)
+        linkChanged(nil)
+        status.quietly(issue.title)
+        cover(.failed(issue))
     }
 
     func showRecovery(_ reason: String, delay: Double) {
-        updateBar()
         health.reconnecting(reason)
-        let deadline = ProcessInfo.processInfo.systemUptime + delay
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] timer in
-            guard let self, self.retry != nil else { timer.invalidate(); return }
-            let seconds = max(1, Int(ceil(deadline - ProcessInfo.processInfo.systemUptime)))
-            self.status.stringValue = "Retry in \(seconds)s · " + reason
-        }
-        countdown = timer
-        RunLoop.main.add(timer, forMode: .common)
-        timer.fire()
+        linkChanged(.reconnecting)
+        cover(.reconnecting(reason, until: Date(timeIntervalSinceNow: delay)))
     }
 
-    func clearRecovery() {
-        countdown?.invalidate()
-        countdown = nil
-        retry = nil
-        health.reset()
-    }
-
-    @objc private func retryImmediately() {
-        retry?.cancel()
-        clearRecovery()
+    func retryImmediately() {
+        guard let retry else { return }
+        retry.cancel()
+        self.retry = nil
+        cover(.reconnecting(lastIssue?.title ?? "Connection lost", until: Date()))
         connect()
     }
 }

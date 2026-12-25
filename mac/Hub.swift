@@ -1,651 +1,525 @@
-import AppKit
+import SwiftUI
 
-@MainActor private func stack(_ views: [NSView], vertical: Bool = false, spacing: CGFloat = 10) -> NSStackView {
-    let row = NSStackView(views: views)
-    row.orientation = vertical ? .vertical : .horizontal
-    row.alignment = vertical ? .leading : .centerY
-    row.distribution = .fill
-    row.spacing = spacing
-    return row
-}
+enum LinkState { case connecting, live, reconnecting }
 
-@MainActor private func label(_ text: String, size: CGFloat = 13, bold: Bool = false) -> NSTextField {
-    let field = NSTextField(labelWithString: text)
-    field.font = .systemFont(ofSize: size, weight: bold ? .semibold : .regular)
-    field.textColor = bold ? .labelColor : .secondaryLabelColor
-    field.lineBreakMode = .byTruncatingTail
-    field.toolTip = text
-    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    return field
-}
-
-private func symbol(_ name: String, _ title: String) -> NSImage? {
-    NSImage(systemSymbolName: name, accessibilityDescription: title)
-}
-
-@MainActor private func primary(_ title: String, _ target: AnyObject, _ action: Selector) -> NSButton {
-    let button = NSButton(title: title, target: target, action: action)
-    button.bezelColor = .controlAccentColor
-    button.controlSize = .large
-    return button
-}
-
-@MainActor private func badge(_ text: String) -> NSTextField {
-    let field = label("  \(text)  ", size: 12, bold: true)
-    field.wantsLayer = true
-    field.layer?.cornerRadius = 9
-    field.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-    field.alignment = .center
-    field.heightAnchor.constraint(equalToConstant: 19).isActive = true
-    field.setContentCompressionResistancePriority(.required, for: .horizontal)
-    return field
-}
-
-private extension NSView {
-    func fill(with view: NSView, inset: CGFloat = 0) {
-        view.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(view)
-        NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-            view.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
-            view.topAnchor.constraint(equalTo: topAnchor, constant: inset),
-            view.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -inset)
-        ])
-    }
-}
-
-private final class HostCard: NSView {
-    var connect: (() -> Void)?
-    private let state = label("", size: 12, bold: true)
-    private let dot = label("●", size: 11)
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 { connect?() }
-    }
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let hit = super.hitTest(point) else { return nil }
-        return hit is NSButton ? hit : self
-    }
-    @objc func openHost() { connect?() }
-
-    func configure(_ host: HostProfile, menu: NSMenu) {
-        wantsLayer = true
-        layer?.cornerRadius = 14
-        layer?.borderWidth = 1
-        let icon = NSImageView()
-        icon.image = symbol(host.pinned ? "pin.fill" : "desktopcomputer", host.pinned ? "Pinned" : "Machine")
-        icon.contentTintColor = .controlAccentColor
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        let name = label(host.displayName, size: 16, bold: true)
-        let target = label(host.sshTarget)
-        let identity = stack([name, target], vertical: true, spacing: 4)
-        identity.setContentHuggingPriority(.init(1), for: .horizontal)
-        let time = host.lastConnectedAt.map {
-            "Connected " + RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date())
-        } ?? "Never connected"
-        let details = stack([stack([dot, state], spacing: 5), label(time, size: 12)], vertical: true, spacing: 4)
-        details.widthAnchor.constraint(equalToConstant: 155).isActive = true
-        let more = NSPopUpButton(frame: .zero, pullsDown: true)
-        more.isBordered = false
-        more.toolTip = "Machine actions"
-        menu.insertItem(withTitle: "•••", action: nil, keyEquivalent: "", at: 0)
-        more.menu = menu
-        more.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        let row = stack([icon, identity, badge(host.desktopEnvironment.title), details,
-                         primary("Connect", self, #selector(openHost)), more], spacing: 16)
-        fill(with: row, inset: 18)
-        for field in [name, target] {
-            field.widthAnchor.constraint(lessThanOrEqualTo: identity.widthAnchor).isActive = true
-        }
-        updateColors()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateColors()
-    }
-    private func updateColors() {
-        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        layer?.borderColor = NSColor.separatorColor.cgColor
-    }
-    func show(_ value: HostProbeState) {
-        state.stringValue = value.title
-        switch value {
-        case .online(let running): dot.textColor = running ? .systemBlue : .systemGreen
-        case .offline: dot.textColor = .systemRed
-        case .checking: dot.textColor = .systemOrange
-        case .unknown: dot.textColor = .secondaryLabelColor
-        }
-    }
-}
-
-@MainActor private final class HostEditorSheet: NSObject, NSTextFieldDelegate {
-    private var profile: HostProfile
-    private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 438),
-                                styleMask: [.titled], backing: .buffered, defer: false)
-    private let name = NSTextField(), target = NSTextField()
-    private let desktop = NSPopUpButton(), video = NSPopUpButton(), transport = NSPopUpButton()
-    private let resolution = NSPopUpButton(), rate = NSPopUpButton()
-    private let defaults = NSButton(checkboxWithTitle: "Use global / auto defaults", target: nil, action: nil)
-    private let result = label("")
-    private let modes = ["auto", "hidpi", "3440x1440", "2560x1440", "1920x1080"]
-    private let rates = [15, 30, 60, 100]
-    private var testID = UUID()
-    private let save: (HostProfile) throws -> Void
-
-    init(_ host: HostProfile, adding: Bool, save: @escaping (HostProfile) throws -> Void) {
-        profile = host
-        self.save = save
-        super.init()
-        let title = adding ? "Add Machine" : "Edit Machine"
-        name.stringValue = host.displayName
-        name.placeholderString = "Use SSH target"
-        target.stringValue = host.sshTarget
-        target.placeholderString = "user@linux-host or SSH alias"
-        target.delegate = self
-        desktop.addItems(withTitles: ["Plasma", "IceWM"])
-        desktop.selectItem(at: host.desktopEnvironment == .plasma ? 0 : 1)
-        desktop.target = self
-        desktop.action = #selector(clearTest)
-        video.addItems(withTitles: ["Global", "AV1", "HEVC"])
-        transport.addItems(withTitles: ["Global", "QUIC", "SSH"])
-        video.selectItem(at: host.preferAV1.map { $0 ? 1 : 2 } ?? 0)
-        transport.selectItem(at: host.preferQUIC.map { $0 ? 1 : 2 } ?? 0)
-        resolution.addItems(withTitles: ["Global", "Match display", "HiDPI", "3440 × 1440", "2560 × 1440", "1920 × 1080"])
-        rate.addItems(withTitles: ["Global"] + rates.map { "\($0) Mb/s" })
-        resolution.selectItem(at: (modes.firstIndex(of: host.resolutionMode ?? "") ?? -1) + 1)
-        rate.selectItem(at: (rates.firstIndex(of: host.maxBitrateMbps ?? 0) ?? -1) + 1)
-        defaults.state = host.autoMode ? .on : .off
-        defaults.target = self
-        defaults.action = #selector(updateDefaults)
-        updateDefaults()
-        func row(_ title: String, _ control: NSView) -> NSStackView {
-            let caption = label(title)
-            caption.widthAnchor.constraint(equalToConstant: 102).isActive = true
-            control.widthAnchor.constraint(equalToConstant: 298).isActive = true
-            return stack([caption, control])
-        }
-        let test = NSButton(title: "Test SSH Connection", target: self, action: #selector(probe))
-        let cancel = NSButton(title: "Cancel", target: self, action: #selector(close))
-        cancel.keyEquivalent = "\u{1b}"
-        let done = primary(adding ? "Add Machine" : "Save", self, #selector(submit))
-        done.keyEquivalent = "\r"
-        let actions = stack([NSView(), cancel, done])
-        actions.widthAnchor.constraint(equalToConstant: 412).isActive = true
-        let form = stack([label(title, size: 19, bold: true), row("Display name", name),
-                          row("SSH target", target), row("Desktop", desktop), stack([test, result]),
-                          defaults, row("Video", video), row("Transport", transport),
-                          row("Resolution", resolution), row("Max bitrate", rate), actions],
-                         vertical: true, spacing: 9)
-        panel.setContentSize(NSSize(width: 460, height: form.fittingSize.height + 48))
-        panel.contentView!.fill(with: form, inset: 24)
-    }
-
-    func present(on parent: NSWindow) {
-        parent.beginSheet(panel) { [self] _ in panel.orderOut(nil) }
-        panel.makeFirstResponder(target)
-    }
-    func controlTextDidChange(_ obj: Notification) { clearTest() }
-    @objc private func clearTest() {
-        testID = UUID()
-        result.stringValue = ""
-    }
-    @objc private func updateDefaults() {
-        for field in [video, transport, resolution, rate] { field.isEnabled = defaults.state == .off }
-    }
-    @objc private func close() { panel.sheetParent?.endSheet(panel) }
-    private func readTarget() -> Bool {
-        let address = target.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let environment: DesktopEnvironment = desktop.indexOfSelectedItem == 0 ? .plasma : .icewm
-        if address != profile.sshTarget || environment != profile.desktopEnvironment {
-            profile.lastConnectedAt = nil
-        }
-        profile.sshTarget = address
-        profile.desktopEnvironment = environment
-        guard HostProfile.validTarget(profile.sshTarget) else {
-            result.stringValue = "Enter user@host or an alias"
-            return false
-        }
-        return true
-    }
-    @objc private func probe() {
-        guard readTarget() else { return }
-        clearTest()
-        let id = testID
-        result.stringValue = "Checking…"
-        HostSSH.probe(profile) { [weak self] state in
-            guard let self, self.testID == id else { return }
-            self.result.stringValue = state.title
-        }
-    }
-    @objc private func submit() {
-        guard readTarget() else { return }
-        let title = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        profile.displayName = title.isEmpty ? profile.sshTarget : title
-        profile.autoMode = defaults.state == .on
-        func choice<T>(_ field: NSPopUpButton, _ values: [T]) -> T? {
-            let i = field.indexOfSelectedItem - 1
-            return values.indices.contains(i) ? values[i] : nil
-        }
-        profile.preferAV1 = choice(video, [true, false])
-        profile.preferQUIC = choice(transport, [true, false])
-        profile.resolutionMode = choice(resolution, modes)
-        profile.maxBitrateMbps = choice(rate, rates)
-        do { try save(profile); close() }
-        catch { NSAlert(error: error).runModal() }
-    }
-}
-
-private final class HostList: NSView {
-    override var isFlipped: Bool { true }
-}
-
-final class HubView: NSView, NSSearchFieldDelegate {
+@MainActor final class HubModel: ObservableObject {
     private let store: HostStore
     private let environment: DesktopEnvironment
-    private let search = NSSearchField()
-    private let list = stack([], vertical: true, spacing: 12)
-    private let notice = label("")
-    private var browser: NSStackView!
-    private var progress: NSStackView!
-    private let spinner = NSProgressIndicator()
-    private let progressTitle = label("", size: 16, bold: true)
-    let cancel = NSButton(title: "Cancel", target: nil, action: nil)
-    private var states = [UUID: HostProbeState]()
-    private var cards = [UUID: HostCard]()
-    private var generation = UUID()
-    private var isEnding = false
-    var onConnect: ((HostProfile) -> Void)?
-    var onEnd: ((HostProfile) -> Void)?
+    @Published private(set) var hosts = [HostProfile]()
+    @Published private(set) var states = [UUID: HostProbeState]()
+    @Published private(set) var glimpses = [UUID: Glimpse]()
+    // The machine in the desktop window, if any.
+    @Published var link: (id: UUID, state: LinkState)?
+    @Published private(set) var notice = ""
+    @Published var editing: HostProfile?
+    private var noticeEnd: DispatchWorkItem?
+    private var checked = 0.0, generation = UUID()
+    private var ending = Set<UUID>()
 
-    init(environment: DesktopEnvironment) {
+    init(environment: DesktopEnvironment, store: HostStore? = nil) {
         self.environment = environment
-        store = HostStore(environment: environment)
-        super.init(frame: .zero)
-        wantsLayer = true
-        let mark = NSImageView()
-        mark.image = symbol("rectangle.connected.to.line.below", "DankRelay")
-        mark.contentTintColor = .controlAccentColor
-        search.placeholderString = "Search machines"
-        search.delegate = self
-        search.widthAnchor.constraint(equalToConstant: 220).isActive = true
-        let header = stack([mark, label("DankRelay", size: 24, bold: true), NSView(), search])
-        let refresh = NSButton(title: "Refresh Status", target: self, action: #selector(refreshStatus))
-        let tools = stack([label("Machines", size: 18, bold: true), NSView(), refresh, importButton(), addButton()])
-        let scroll = NSScrollView()
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        let document = HostList()
-        document.translatesAutoresizingMaskIntoConstraints = false
-        scroll.documentView = document
-        document.fill(with: list)
-        let clip = scroll.contentView
-        NSLayoutConstraint.activate([
-            document.topAnchor.constraint(equalTo: clip.topAnchor),
-            document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
-            document.widthAnchor.constraint(equalTo: clip.widthAnchor)
-        ])
-        let layout = stack([header, tools, notice, scroll], vertical: true, spacing: 16)
-        browser = layout
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        progress = stack([spinner, progressTitle, cancel], spacing: 14)
-        progress.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(progress)
-        NSLayoutConstraint.activate([
-            progress.centerXAnchor.constraint(equalTo: centerXAnchor),
-            progress.centerYAnchor.constraint(equalTo: centerYAnchor),
-            progress.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -60)
-        ])
-        fill(with: layout, inset: 26)
-        for view in [header, tools, scroll] {
-            view.widthAnchor.constraint(equalTo: layout.widthAnchor).isActive = true
-        }
-        notice.widthAnchor.constraint(lessThanOrEqualTo: layout.widthAnchor).isActive = true
+        self.store = store ?? HostStore(environment: environment)
+        reload()
+        for host in hosts { glimpses[host.id] = Glimpse(saved: host.id) }
+        if let error = self.store.loadError { notice = "Saved machines could not be read. " + error.localizedDescription }
     }
-    required init?(coder: NSCoder) { fatalError("Programmatic only") }
+    private func reload() {
+        hosts = store.profiles.sorted {
+            if $0.pinned != $1.pinned { return $0.pinned }
+            return ($0.lastConnectedAt ?? .distantPast) > ($1.lastConnectedAt ?? .distantPast)
+        }
+    }
 
+    func say(_ text: String, for seconds: Double = 6) {
+        guard store.loadError == nil else { return }
+        noticeEnd?.cancel()
+        notice = text
+        let work = DispatchWorkItem { [weak self] in self?.notice = "" }
+        noticeEnd = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+    func blank() -> HostProfile { HostProfile(displayName: "", sshTarget: "", desktopEnvironment: environment) }
+    func isNew(_ host: HostProfile) -> Bool { !store.profiles.contains { $0.id == host.id } }
+    func state(_ host: HostProfile) -> HostProbeState { states[host.id] ?? .unknown }
+    func linkState(_ host: HostProfile) -> LinkState? { link?.id == host.id ? link?.state : nil }
+    func verb(_ host: HostProfile) -> String {
+        if linkState(host) != nil { return "Show" }
+        if case .online(true) = state(host) { return "Resume" }
+        return "Connect"
+    }
+    func reachable(_ host: HostProfile) -> Bool {
+        if linkState(host) == nil, case .offline = state(host) { return false }
+        return true
+    }
+
+    func save(_ host: HostProfile) throws {
+        let old = store.profiles.first { $0.id == host.id }
+        try store.save(host)
+        reload()
+        if old?.sshTarget != host.sshTarget || old?.desktopEnvironment != host.desktopEnvironment {
+            if old != nil { forget(host) }
+            refresh(force: true)
+        }
+    }
+    private func attempt(_ work: () throws -> Void) {
+        do { try work() } catch { say(error.localizedDescription, for: 12) }
+    }
+    func pin(_ host: HostProfile) {
+        var host = host
+        host.pinned.toggle()
+        attempt { try save(host) }
+    }
+    func duplicate(_ host: HostProfile) {
+        var copy = host
+        copy.id = UUID()
+        copy.displayName += " Copy"
+        copy.lastConnectedAt = nil
+        copy.pinned = false
+        attempt { try save(copy) }
+    }
+    func delete(_ host: HostProfile) {
+        attempt { try store.delete(host); forget(host); reload() }
+    }
+    private func forget(_ host: HostProfile) {
+        glimpses[host.id] = nil
+        Glimpse.forget(host.id)
+    }
+    var newAliases: [String] {
+        let saved = Set(store.profiles.map { $0.sshTarget.lowercased() })
+        return SSHConfigDiscovery.discover().filter { !saved.contains($0.lowercased()) }
+    }
+    func add(alias: String) {
+        attempt { try save(HostProfile(displayName: alias, sshTarget: alias, desktopEnvironment: environment)) }
+    }
+    // Prefer the saved machine when one matches an address from the command line.
+    func host(for address: String) -> HostProfile {
+        store.profiles.first { $0.sshTarget == address && $0.desktopEnvironment == environment }
+            ?? HostProfile(displayName: address, sshTarget: address, desktopEnvironment: environment)
+    }
     func upsertDeployedHost(address: String, environment: DesktopEnvironment) -> HostProfile {
         if let existing = store.profiles.first(where: { $0.sshTarget == address && $0.desktopEnvironment == environment }) {
             return existing
         }
-        let profile = HostProfile(displayName: address, sshTarget: address, desktopEnvironment: environment)
-        try? store.save(profile)
-        refreshStatus()
-        return profile
+        let host = HostProfile(displayName: address, sshTarget: address, desktopEnvironment: environment)
+        attempt { try save(host) }
+        return host
     }
 
-    private func addButton() -> NSButton { primary("+ Add Machine", self, #selector(add)) }
-    private func importButton() -> NSButton {
-        NSButton(title: "Import from ~/.ssh/config", target: self, action: #selector(showImports(_:)))
-    }
-    func message(_ text: String) {
-        notice.stringValue = store.loadError?.localizedDescription ?? text
-        notice.toolTip = notice.stringValue
-        notice.isHidden = notice.stringValue.isEmpty
-    }
-    func waiting(_ text: String) {
-        alphaValue = 1
-        isHidden = false
-        browser.isHidden = true
-        progress.isHidden = false
-        progressTitle.stringValue = text
-        spinner.startAnimation(nil)
-    }
-    func revealDesktop(animated: Bool) {
-        spinner.stopAnimation(nil)
-        guard animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            isHidden = true
-            return
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.18
-            animator().alphaValue = 0
-        } completionHandler: { [weak self] in
-            guard let self, self.alphaValue == 0 else { return }
-            self.isHidden = true
-        }
-    }
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.windowBackgroundColor.setFill()
-        dirtyRect.fill()
-    }
-    func show(_ text: String = "") {
-        spinner.stopAnimation(nil)
-        progress.isHidden = true
-        browser.isHidden = false
-        alphaValue = 1
-        message(text)
-        isHidden = false
-        refreshStatus()
-    }
-    func endSession(_ host: HostProfile) {
-        isEnding = true
-        message("Ending session…")
-        HostSSH.stop(host) { [weak self] ok in
-            guard let self else { return }
-            self.isEnding = false
-            self.message(ok ? "Session ended" : "Could not confirm session shutdown")
-            self.refreshStatus()
-        }
-    }
-    func connected(_ profile: HostProfile) {
-        var host = profile
-        host.lastConnectedAt = Date()
-        DispatchQueue.main.async { [weak self] in
-            UserDefaults.standard.set(host.sshTarget, forKey: "RemoteHost")
-            do { try self?.store.save(host) }
-            catch { NSAlert(error: error).runModal() }
-        }
-    }
-    func controlTextDidChange(_ obj: Notification) { rebuild() }
-    @objc func refreshStatus() {
+    // Called whenever the window comes forward, so there is no refresh button.
+    func refresh(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now - checked > 15 else { return }
+        checked = now
         generation = UUID()
         let current = generation
-        states.removeAll()
-        for host in store.profiles {
-            states[host.id] = .checking
+        for host in hosts {
+            // Keep showing the last answer while asking again.
+            if states[host.id] == nil { states[host.id] = .checking }
             HostSSH.probe(host) { [weak self] state in
                 guard let self, current == self.generation else { return }
                 self.states[host.id] = state
-                self.cards[host.id]?.show(state)
             }
         }
-        rebuild()
     }
-    private func rebuild() {
-        for view in list.arrangedSubviews {
-            list.removeArrangedSubview(view)
-            view.removeFromSuperview()
+    func connected(_ host: HostProfile) {
+        var host = host
+        host.lastConnectedAt = Date()
+        states[host.id] = .online(sessionRunning: true)
+        UserDefaults.standard.set(host.sshTarget, forKey: "RemoteHost")
+        // A machine opened with --host is not in the list.
+        if !isNew(host) { attempt { try save(host) } }
+    }
+    func remember(_ picture: CGImage?, of host: HostProfile) {
+        guard let picture, !isNew(host), let glimpse = Glimpse(picture) else { return }
+        glimpses[host.id] = glimpse
+        glimpse.save(host.id)
+    }
+    func endSession(_ host: HostProfile) {
+        guard ending.insert(host.id).inserted else { return }
+        say("Ending the session on \(host.displayName)…", for: 20)
+        HostSSH.stop(host) { [weak self] ok in
+            guard let self else { return }
+            self.ending.remove(host.id)
+            self.say(ok ? "Session ended" : "Could not confirm that the session ended")
+            self.refresh(force: true)
         }
-        cards.removeAll()
-        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hosts = store.profiles.filter {
-            query.isEmpty || $0.displayName.localizedCaseInsensitiveContains(query) ||
-                $0.sshTarget.localizedCaseInsensitiveContains(query)
-        }.sorted {
-            if $0.pinned != $1.pinned { return $0.pinned }
-            return ($0.lastConnectedAt ?? .distantPast) > ($1.lastConnectedAt ?? .distantPast)
-        }
-        if hosts.isEmpty {
-            let empty = store.profiles.isEmpty
-            let title = empty ? "Connect your first Linux machine" : "No matching machines"
-            let hint = empty ? "Add a user@host or import an SSH alias. Verify the host key in Terminal first." :
-                               "Try a different name or SSH target."
-            let content = stack([label(title, size: 19, bold: true), label(hint)], vertical: true, spacing: 14)
-            if empty { content.addArrangedSubview(stack([addButton(), importButton()])) }
-            let box = NSBox()
-            box.titlePosition = .noTitle
-            box.contentView!.fill(with: content, inset: 24)
-            list.addArrangedSubview(box)
-            box.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
-        }
-        for host in hosts {
-            let card = HostCard()
-            let menu = NSMenu()
-            let actions: [(String, Selector)] = [
-                ("Edit…", #selector(edit(_:))), ("End Linux Session…", #selector(end(_:))),
-                ("Duplicate", #selector(duplicate(_:))), (host.pinned ? "Unpin" : "Pin", #selector(pin(_:))),
-                ("Delete…", #selector(deleteHost(_:)))
-            ]
-            for (title, action) in actions {
-                let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
-                item.target = self
-                item.representedObject = host
-            }
-            card.configure(host, menu: menu)
-            card.connect = { [weak self] in
-                guard let self, !self.isEnding else { return }
-                self.onConnect?(host)
-            }
-            card.show(states[host.id] ?? .unknown)
-            list.addArrangedSubview(card)
-            card.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
-            cards[host.id] = card
-        }
-    }
-
-    private func newHost(_ target: String) -> HostProfile {
-        HostProfile(displayName: target, sshTarget: target, desktopEnvironment: environment)
-    }
-    private func save(_ host: HostProfile) throws {
-        try store.save(host)
-        search.stringValue = ""
-        message("")
-        refreshStatus()
-    }
-    private func editor(_ host: HostProfile, adding: Bool) {
-        guard let window else { return }
-        HostEditorSheet(host, adding: adding) { [weak self] in try self?.save($0) }.present(on: window)
-    }
-    @objc private func add() { editor(newHost(""), adding: true) }
-    @objc private func edit(_ item: NSMenuItem) {
-        if let host = item.representedObject as? HostProfile { editor(host, adding: false) }
-    }
-    @objc private func end(_ item: NSMenuItem) {
-        guard !isEnding else { return }
-        if let host = item.representedObject as? HostProfile { onEnd?(host) }
-    }
-    @objc private func pin(_ item: NSMenuItem) {
-        guard var host = item.representedObject as? HostProfile else { return }
-        host.pinned.toggle()
-        do { try store.save(host); rebuild() } catch { NSAlert(error: error).runModal() }
-    }
-    @objc private func duplicate(_ item: NSMenuItem) {
-        guard var host = item.representedObject as? HostProfile else { return }
-        host.id = UUID()
-        host.displayName += " Copy"
-        host.lastConnectedAt = nil
-        host.pinned = false
-        do { try save(host) } catch { NSAlert(error: error).runModal() }
-    }
-    @objc private func deleteHost(_ item: NSMenuItem) {
-        guard let host = item.representedObject as? HostProfile else { return }
-        let alert = NSAlert()
-        alert.messageText = "Delete \(host.displayName) from the Hub?"
-        alert.informativeText = "The Linux session will keep running."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Delete").hasDestructiveAction = true
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
-        do { try store.delete(host); refreshStatus() } catch { NSAlert(error: error).runModal() }
-    }
-    @objc private func showImports(_ sender: NSButton) {
-        let menu = NSMenu()
-        let saved = Set(store.profiles.map { $0.sshTarget.lowercased() })
-        for alias in SSHConfigDiscovery.discover() where !saved.contains(alias.lowercased()) {
-            let item = menu.addItem(withTitle: alias, action: #selector(importAlias(_:)), keyEquivalent: "")
-            item.target = self
-        }
-        if menu.items.isEmpty { menu.addItem(withTitle: "No new SSH aliases", action: nil, keyEquivalent: "") }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY), in: sender)
-    }
-    @objc private func importAlias(_ item: NSMenuItem) {
-        do { try save(newHost(item.title)) } catch { NSAlert(error: error).runModal() }
     }
 }
 
-final class SessionBar: NSView {
-    private let disconnect = NSButton(title: "Disconnect", target: nil, action: nil)
-    let status = label("", size: 12)
-    private let name = label("", size: 14, bold: true)
-    private let stream = badge("")
-    private var mute: NSButton!, capture: NSButton!, overlay: NSButton!
-    private var timer: Timer?
-    var started: Bool { timer != nil }
-    weak var muteItem: NSMenuItem?
-    weak var overlayItem: NSMenuItem?
+struct HubActions {
+    let connect: (HostProfile) -> Void
+    let end: (HostProfile) -> Void
+    let setup: () -> Void
+}
 
-    func configure(_ viewer: Viewer) {
-        disconnect.target = viewer
-        disconnect.action = #selector(Viewer.toggle)
-        disconnect.image = symbol("chevron.backward", "Back to Hub")
-        disconnect.imagePosition = .imageLeading
-        func tool(_ image: String, _ title: String, _ action: Selector) -> NSButton {
-            let button = NSButton(image: symbol(image, title) ?? NSImage(size: .zero), target: viewer, action: action)
-            button.bezelStyle = .texturedRounded
-            button.toolTip = title
-            return button
-        }
-        mute = tool("speaker.slash", "Mute", #selector(Viewer.muteFromBar))
-        capture = tool("cursorarrow", "Capture mouse (⌃⌥G)", #selector(Viewer.captureFromBar))
-        overlay = tool("gauge", "Performance overlay (⌃⌥H)", #selector(Viewer.overlayFromBar))
-        let full = tool("arrow.up.left.and.arrow.down.right", "Full screen (⌃⌥F)", #selector(Viewer.fullFromBar))
-        let row = stack([disconnect, name, stream, status, mute, capture, full, overlay], spacing: 8)
-        status.setContentHuggingPriority(.init(1), for: .horizontal)
-        status.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        fill(with: row, inset: 9)
-    }
-
-    func sync(_ viewer: Viewer) {
-        guard mute != nil else { return }
-        mute.contentTintColor = viewer.muted ? .controlAccentColor : .secondaryLabelColor
-        capture.contentTintColor = viewer.screen.captured ? .controlAccentColor : .secondaryLabelColor
-        overlay.contentTintColor = viewer.showHUD ? .controlAccentColor : .secondaryLabelColor
-    }
-
-    func start(_ viewer: Viewer, host: HostProfile, canvas: Canvas) {
-        name.stringValue = host.displayName
-        name.toolTip = host.sshTarget
-        mute.isEnabled = canvas.audio != nil
-        capture.isEnabled = true
-        stream.isHidden = false
-        sync(viewer)
-        let transport = canvas.transport
-        let initial = canvas.videoCodec
-        stream.stringValue = "  \(transport) · \(initial)  "
-        // Read the main-thread HUD snapshot, never poll the decoder across threads.
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self, weak viewer] timer in
-            guard let self, let viewer else { timer.invalidate(); return }
-            guard !self.isHidden, let codec = viewer.sessionCodec else { return }
-            let value = "  \(transport) · \(codec)  "
-            if self.stream.stringValue != value { self.stream.stringValue = value }
+private struct MachineStatus: View {
+    let host: HostProfile
+    let state: HostProbeState
+    let link: LinkState?
+    var compact = false
+    private var current: (String, Color, Bool) {
+        switch link {
+        case .live: return ("Connected", Palette.mint, false)
+        case .connecting: return ("Connecting…", Palette.sky, false)
+        case .reconnecting: return ("Reconnecting…", .orange, false)
+        case nil:
+            switch state {
+            case .online(let running): return (running ? "Session running" : "Online", Palette.mint, true)
+            case .offline(let reason): return (reason, .white.opacity(0.35), true)
+            case .checking, .unknown: return ("Checking…", .white.opacity(0.35), false)
+            }
         }
     }
-
-    func reset() {
-        timer?.invalidate()
-        timer = nil
-        stream.isHidden = true
-        name.stringValue = ""
-        mute?.isEnabled = false
-        capture?.isEnabled = false
+    var body: some View {
+        TimelineView(.everyMinute) { now in
+            HStack(spacing: 8) {
+                Circle().fill(current.1).frame(width: 7, height: 7).shadow(color: current.1.opacity(0.9), radius: 4)
+                Text(line(now.date)).lineLimit(1).contentTransition(.opacity)
+            }
+        }
+        .font(.system(size: compact ? 12 : 13)).foregroundStyle(.white.opacity(0.68))
+        .accessibilityElement(children: .combine)
+    }
+    private func line(_ now: Date) -> String {
+        var parts = [current.0]
+        if current.2, let last = host.lastConnectedAt {
+            let formatter = RelativeDateTimeFormatter()
+            formatter.dateTimeStyle = .named
+            parts.append(now.timeIntervalSince(last) < 60 ? "used just now"
+                         : "used " + formatter.localizedString(for: last, relativeTo: now))
+        }
+        if !compact && host.sshTarget != host.displayName { parts.append(host.sshTarget) }
+        return parts.joined(separator: "  ·  ")
     }
 }
 
-extension Viewer {
-    var overrides: HostProfile? { currentHost?.autoMode == false ? currentHost : nil }
-
-    func installHub(in root: NSView) {
-        let view = HubView(environment: plasma ? .plasma : .icewm)
-        hub = view
-        root.fill(with: view)
-        window.minSize = NSSize(width: 760, height: 400)
-        view.cancel.target = self
-        view.cancel.action = #selector(showHub)
-        view.onConnect = { [weak self] host in
-            guard let self, self.active == nil, self.retry == nil else { return }
-            self.currentHost = host
-            self.window.makeFirstResponder(nil)
-            self.toggle()
-        }
-        view.onEnd = { [weak self] host in self?.confirmEnd(host) }
-        showHub()
+private struct MachineMenu: View {
+    @ObservedObject var model: HubModel
+    let host: HostProfile
+    let actions: HubActions
+    let remove: () -> Void
+    var body: some View {
+        let busy = model.linkState(host) != nil
+        Button(busy ? "Show Desktop" : "Connect") { actions.connect(host) }
+        Divider()
+        Button("Edit…") { model.editing = host }.disabled(busy)
+        Button("Duplicate") { model.duplicate(host) }
+        Button(host.pinned ? "Unpin" : "Pin to Top") { model.pin(host) }
+        Divider()
+        Button("End Linux Session…") { actions.end(host) }
+        Button("Remove…", role: .destructive, action: remove).disabled(busy)
     }
+}
 
-    @objc func showHub() {
-        guard let hub, window.attachedSheet == nil else { return }
-        if active != nil || retry != nil { toggle(); return }
-        currentHost = nil
-        screen.isHidden = true
-        sessionBar.isHidden = true
-        sessionBar.reset()
-        window.makeFirstResponder(nil)
-        hub.show(status.stringValue)
+// One machine fills the window.
+private struct Stage: View {
+    @ObservedObject var model: HubModel
+    let host: HostProfile
+    let actions: HubActions
+    let remove: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        let glimpse = model.glimpses[host.id]
+        let aspect = glimpse?.aspect ?? 3440.0 / 1440
+        GeometryReader { g in
+            let width = max(260, min(g.size.width - 144, (g.size.height - 236) * aspect, 1180))
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Button { actions.connect(host) } label: {
+                    MiniDisplay(glimpse: glimpse, lit: model.reachable(host), bezel: 7)
+                        .frame(width: width, height: width / aspect)
+                }
+                .buttonStyle(.plain)
+                .shadow(color: .black.opacity(0.55), radius: 34, y: 22)
+                .scaleEffect(hovering && !reduceMotion ? 1.012 : 1)
+                .animation(.spring(duration: 0.4), value: hovering)
+                .onHover { hovering = $0 }
+                .contextMenu { MachineMenu(model: model, host: host, actions: actions, remove: remove) }
+                .accessibilityLabel("\(model.verb(host)) \(host.displayName)")
+                Text(host.displayName).font(.system(size: 30, weight: .semibold)).tracking(-0.4)
+                    .foregroundStyle(.white).lineLimit(1).padding(.top, 30)
+                MachineStatus(host: host, state: model.state(host), link: model.linkState(host)).padding(.top, 7)
+                HStack(spacing: 10) {
+                    Button(model.verb(host)) { actions.connect(host) }
+                        .buttonStyle(PillStyle(prominent: true)).controlSize(.extraLarge)
+                        .keyboardShortcut(.defaultAction)
+                    Menu { MachineMenu(model: model, host: host, actions: actions, remove: remove) } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .menuStyle(.button).buttonStyle(RoundStyle(diameter: 38)).menuIndicator(.hidden)
+                    .fixedSize().accessibilityLabel("More actions")
+                }
+                .padding(.top, 22)
+                Spacer(minLength: 0)
+            }
+            .frame(width: g.size.width, height: g.size.height)
+        }
+        .padding(.horizontal, 24)
     }
+}
 
-    func updateSessionChrome() {
-        guard let hub else { return }
-        if active == nil && retry == nil {
-            sessionBar.isHidden = true
-            if currentHost != nil { showHub() }
-            return
+private struct Tile: View {
+    @ObservedObject var model: HubModel
+    let host: HostProfile
+    let actions: HubActions
+    let remove: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        Button { actions.connect(host) } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                MiniDisplay(glimpse: model.glimpses[host.id], lit: model.reachable(host), bezel: 5)
+                    .aspectRatio(16.0 / 9, contentMode: .fit)
+                    .overlay {
+                        if hovering {
+                            Text(model.verb(host)).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.ink)
+                                .padding(.horizontal, 20).padding(.vertical, 9)
+                                .background(.white.opacity(0.95), in: Capsule())
+                                .shadow(color: .black.opacity(0.4), radius: 14, y: 5)
+                                .transition(.opacity)
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.45), radius: hovering ? 24 : 16, y: 11)
+                HStack(spacing: 6) {
+                    Text(host.displayName).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                    if host.pinned {
+                        Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.white.opacity(0.45))
+                            .accessibilityLabel("Pinned")
+                    }
+                }
+                .padding(.top, 15).padding(.leading, 6)
+                MachineStatus(host: host, state: model.state(host), link: model.linkState(host), compact: true)
+                    .padding(.top, 4).padding(.leading, 6)
+            }
+            .contentShape(Rectangle())
         }
-        guard let renderer, let host = currentHost else {
-            sessionBar.isHidden = true
-            sessionBar.reset()
-            hub.waiting(status.stringValue)
-            return
-        }
-        guard !sessionBar.started else { return }
-        hub.connected(host)
-        sessionBar.start(self, host: host, canvas: renderer.canvas)
-        hub.revealDesktop(animated: !fullScreen)
+        .buttonStyle(.plain)
+        .scaleEffect(hovering && !reduceMotion ? 1.012 : 1)
+        .animation(.spring(duration: 0.35), value: hovering)
+        .onHover { hovering = $0 }
+        .contextMenu { MachineMenu(model: model, host: host, actions: actions, remove: remove) }
+        .accessibilityLabel("\(model.verb(host)) \(host.displayName)")
     }
+}
 
-    func confirmEnd(_ host: HostProfile) {
-        screen.reset()
-        let alert = NSAlert()
-        alert.messageText = "End the \(host.desktopEnvironment.title) session on \(host.sshTarget)?"
-        alert.informativeText = "This closes all Linux apps and discards unsaved work. Disconnect keeps apps running."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "End Session").hasDestructiveAction = true
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
-        if active != nil || retry != nil { toggle() }
-        hub?.endSession(host)
-    }
+struct HubView: View {
+    @ObservedObject var model: HubModel
+    let actions: HubActions
+    @State private var query = ""
+    @State private var removing: HostProfile?
+    @State private var aliases = [String]()
 
-    @objc func captureFromBar() { screen.toggleCapture() }
-    @objc func fullFromBar() { window.toggleFullScreen(nil) }
-    @objc func muteFromBar() {
-        if let item = sessionBar.muteItem {
-            toggleMute(item)
+    private var shown: [HostProfile] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? model.hosts : model.hosts.filter {
+            $0.displayName.localizedCaseInsensitiveContains(text) || $0.sshTarget.localizedCaseInsensitiveContains(text)
         }
     }
-    @objc func overlayFromBar() {
-        if let item = sessionBar.overlayItem {
-            toggleHUD(item)
+    private func add() { model.editing = model.blank() }
+    @ViewBuilder private var addItems: some View {
+        Button("Add Machine…", action: add)
+        Menu("Import from SSH Config") {
+            ForEach(aliases, id: \.self) { alias in Button(alias) { model.add(alias: alias) } }
         }
+        .disabled(aliases.isEmpty)
+        Divider()
+        Button("Set Up New Linux Host…", action: actions.setup)
+    }
+    private var bar: some View {
+        HStack(spacing: 10) {
+            Spacer()
+            // Worth its space only once there is something to search through.
+            if model.hosts.count > 6 {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.5))
+                    TextField("Search", text: $query).textFieldStyle(.plain).foregroundStyle(.white)
+                }
+                .font(.system(size: 12)).padding(.horizontal, 11).frame(width: 180, height: 28)
+                .background(.white.opacity(0.10), in: Capsule())
+                .overlay { Capsule().strokeBorder(.white.opacity(0.12)) }
+            }
+            Menu { addItems } label: { Image(systemName: "plus") }
+                .menuStyle(.button).buttonStyle(RoundStyle(diameter: 28)).menuIndicator(.hidden)
+                .fixedSize().help("Add a machine").accessibilityLabel("Add a machine")
+        }
+        .frame(height: 52).padding(.horizontal, 16)
+    }
+    private var empty: some View {
+        VStack(spacing: 0) {
+            Mark().frame(width: 84, height: 84).shadow(color: Palette.blue.opacity(0.6), radius: 40)
+            Text("Your Linux desktop, right here").font(.system(size: 28, weight: .semibold)).tracking(-0.4)
+                .foregroundStyle(.white).padding(.top, 30)
+            Text("Add a machine you can already reach over SSH, or set up a new one.")
+                .font(.system(size: 14)).foregroundStyle(.white.opacity(0.62)).padding(.top, 9)
+            HStack(spacing: 10) {
+                Button("Add Machine", action: add).buttonStyle(PillStyle(prominent: true)).keyboardShortcut(.defaultAction)
+                Button("Set Up New Host", action: actions.setup).buttonStyle(PillStyle())
+            }
+            .controlSize(.extraLarge).padding(.top, 28)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 30)
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            bar
+            if model.hosts.isEmpty {
+                empty
+            } else if model.hosts.count == 1 {
+                Stage(model: model, host: model.hosts[0], actions: actions) { removing = model.hosts[0] }
+                    .padding(.bottom, 26)
+            } else if shown.isEmpty {
+                Text("No machines match “\(query)”").font(.system(size: 15)).foregroundStyle(.white.opacity(0.6))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, 52)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 440), spacing: 30, alignment: .top)], spacing: 34) {
+                        ForEach(shown, id: \.id) { host in
+                            Tile(model: model, host: host, actions: actions) { removing = host }
+                        }
+                    }
+                    .padding(.horizontal, 36).padding(.top, 14).padding(.bottom, 40)
+                }
+                .scrollIndicators(.never)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if !model.notice.isEmpty {
+                Text(model.notice).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 9)
+                    .background(Color(white: 0.09).opacity(0.94), in: Capsule())
+                    .overlay { Capsule().strokeBorder(.white.opacity(0.14)) }
+                    .padding(18).transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: model.notice)
+        .background { Backdrop(glimpse: model.hosts.first.flatMap { model.glimpses[$0.id] }) }
+        .ignoresSafeArea()
+        .preferredColorScheme(.dark)
+        .onAppear { aliases = model.newAliases }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            aliases = model.newAliases
+        }
+        .sheet(item: $model.editing) { host in MachineEditor(host, isNew: model.isNew(host), save: model.save) }
+        .confirmationDialog("Remove “\(removing?.displayName ?? "")”?", isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { host in
+                Button("Remove", role: .destructive) { model.delete(host) }
+        } message: { _ in Text("This only removes it from DankRelay. The Linux session keeps running.") }
+    }
+}
+
+extension HostProfile: Identifiable {}
+
+struct MachineEditor: View {
+    @State private var host: HostProfile
+    @State private var result: (text: String, color: Color)?
+    @State private var testing = UUID()
+    @State private var advanced: Bool
+    private let original: HostProfile
+    private let isNew: Bool
+    private let save: (HostProfile) throws -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    init(_ host: HostProfile, isNew: Bool, save: @escaping (HostProfile) throws -> Void) {
+        _host = State(initialValue: host)
+        _advanced = State(initialValue: !host.autoMode)
+        original = host
+        self.isNew = isNew
+        self.save = save
+    }
+    private var target: String { host.sshTarget.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var valid: Bool { HostProfile.validTarget(target) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(isNew ? "Add Machine" : "Edit Machine").font(.system(size: 17, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 26).padding(.top, 24)
+            Form {
+                Section {
+                    TextField("SSH address", text: $host.sshTarget, prompt: Text("user@host or alias"))
+                    TextField("Name", text: $host.displayName, prompt: Text(target.isEmpty ? "Optional" : target))
+                    Picker("Desktop", selection: $host.desktopEnvironment) {
+                        Text("Plasma").tag(DesktopEnvironment.plasma)
+                        Text("IceWM").tag(DesktopEnvironment.icewm)
+                    }
+                    .pickerStyle(.segmented)
+                    HStack {
+                        Text(result?.text ?? "Uses your existing SSH key")
+                            .foregroundStyle(result?.color ?? .secondary)
+                        Spacer()
+                        Button("Test Connection", action: test).disabled(!valid)
+                    }
+                }
+                Section {
+                    Toggle(isOn: Binding(get: { !advanced }, set: { advanced = !$0 })) {
+                        Text("Tune the stream automatically")
+                        Text("Measures your network and picks the best quality")
+                    }
+                    if advanced {
+                        Picker("Video", selection: $host.preferAV1) {
+                            Text("App setting").tag(Bool?.none)
+                            Text("AV1").tag(Bool?.some(true))
+                            Text("HEVC").tag(Bool?.some(false))
+                        }
+                        Picker("Transport", selection: $host.preferQUIC) {
+                            Text("App setting").tag(Bool?.none)
+                            Text("QUIC").tag(Bool?.some(true))
+                            Text("SSH").tag(Bool?.some(false))
+                        }
+                        Picker("Resolution", selection: $host.resolutionMode) {
+                            Text("App setting").tag(String?.none)
+                            Text("Match display").tag(String?.some("auto"))
+                            Text("Match display, HiDPI").tag(String?.some("hidpi"))
+                            Text("3440 × 1440").tag(String?.some("3440x1440"))
+                            Text("2560 × 1440").tag(String?.some("2560x1440"))
+                            Text("1920 × 1080").tag(String?.some("1920x1080"))
+                        }
+                        Picker("Maximum bitrate", selection: $host.maxBitrateMbps) {
+                            Text("App setting").tag(Int?.none)
+                            ForEach([15, 30, 60, 100], id: \.self) { Text("\($0) Mb/s").tag(Int?.some($0)) }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped).scrollDisabled(true).scrollContentBackground(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(isNew ? "Add" : "Save", action: submit).keyboardShortcut(.defaultAction).disabled(!valid)
+            }
+            .controlSize(.large).padding(.horizontal, 26).padding(.bottom, 22).padding(.top, 4)
+        }
+        .frame(width: 470)
+        .preferredColorScheme(.dark)
+        .onChange(of: host.sshTarget) { clear() }
+        .onChange(of: host.desktopEnvironment) { clear() }
+    }
+    private func clear() { testing = UUID(); result = nil }
+    private func test() {
+        clear()
+        let id = testing
+        var candidate = host
+        candidate.sshTarget = target
+        result = ("Checking…", .secondary)
+        HostSSH.probe(candidate) { state in
+            guard id == testing else { return }
+            switch state {
+            case .online(let running): result = (running ? "Connected. A session is running." : "Connected", .green)
+            default: result = ("Can’t sign in over SSH", .orange)
+            }
+        }
+    }
+    private func submit() {
+        var value = host
+        value.sshTarget = target
+        let name = host.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        value.displayName = name.isEmpty ? target : name
+        value.autoMode = !advanced
+        if target != original.sshTarget || host.desktopEnvironment != original.desktopEnvironment {
+            value.lastConnectedAt = nil
+        }
+        do { try save(value); dismiss() }
+        catch { result = (error.localizedDescription, .orange) }
     }
 }

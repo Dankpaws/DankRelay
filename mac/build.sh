@@ -17,14 +17,8 @@ if [ -f ../deploy-files.txt ]; then
         cp "../$file" "$payload/"
     done < ../deploy-files.txt
 fi
-xcrun swiftc $flags -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift HostStore.swift Hub.swift Deploy.swift Updater.swift AutoTune.swift Diagnostics.swift main.swift -o "$app/Contents/MacOS/DankRelay"
-if [ -f make-icon.swift ]; then
-    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dr-icon.XXXXXX")
-    trap 'rm -rf "$tmpdir"' EXIT
-    iconset="$tmpdir/AppIcon.iconset"
-    mkdir -p "$iconset"
-    xcrun swift make-icon.swift "$iconset" && iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
-fi
+xcrun swiftc $flags -target arm64-apple-macosx14.0 -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift HostStore.swift Theme.swift Hub.swift Session.swift Menus.swift Deploy.swift Updater.swift AutoTune.swift Diagnostics.swift main.swift -o "$app/Contents/MacOS/DankRelay"
+cp icon/Assets.car icon/AppIcon.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -35,6 +29,8 @@ cat > "$app/Contents/Info.plist" <<EOF
 <key>CFBundleVersion</key><string>3</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundleIconName</key><string>AppIcon</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 EOF
