@@ -375,14 +375,25 @@ struct FrameUpdate {
     }
 }
 
-// One slot per session. Take it before drawing so VSync never holds the lock.
+// One pending slot and at most one unpresented drawable in CoreAnimation's FIFO
+// so triple-buffered VSync cannot accumulate 33-50 ms of swapchain latency.
 final class FramePresenter {
     private let lock=NSLock()
     private var pending:FrameUpdate?
+    private var scheduled=false
+    private var inFlightToken:UInt64=0
+    private var inFlightSince=0.0
+    private var nextToken:UInt64=0
     private var cancelled=false
     private let draw:(FrameUpdate)->Void
 
     init(draw:@escaping (FrameUpdate)->Void) { self.draw=draw }
+
+    private func scheduleLocked() {
+        guard !cancelled, !scheduled, inFlightToken == 0, pending != nil else { return }
+        scheduled=true
+        DispatchQueue.main.async { [weak self] in self?.drain() }
+    }
 
     func submit(_ frame:FrameUpdate) throws {
         lock.lock()
@@ -393,25 +404,57 @@ final class FramePresenter {
             latest.bytes+=previous.bytes
             latest.video+=previous.video
             latest.patches+=previous.patches
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let frame=self.take() else { return }
-                self.draw(frame)
-            }
         }
         pending=latest
+        if inFlightToken != 0 && CACurrentMediaTime() - inFlightSince > 0.1 {
+            inFlightToken=0
+        }
+        scheduleLocked()
     }
-    private func take()->FrameUpdate? {
+
+    private func drain() {
         lock.lock()
-        defer { lock.unlock() }
-        let frame=pending
+        if cancelled || pending == nil {
+            scheduled=false
+            lock.unlock()
+            return
+        }
+        let frame=pending!
         pending=nil
-        return frame
+        lock.unlock()
+        draw(frame)
+        lock.lock()
+        scheduled=false
+        scheduleLocked()
+        lock.unlock()
     }
+
+    func trackPresented(_ drawable:CAMetalDrawable) {
+        lock.lock()
+        if cancelled { lock.unlock(); return }
+        nextToken &+= 1
+        if nextToken == 0 { nextToken = 1 }
+        let token=nextToken
+        inFlightToken=token
+        inFlightSince=CACurrentMediaTime()
+        lock.unlock()
+        drawable.addPresentedHandler { [weak self] _ in
+            self?.didPresent(token)
+        }
+    }
+
+    private func didPresent(_ token:UInt64) {
+        lock.lock()
+        if inFlightToken == token { inFlightToken=0 }
+        scheduleLocked()
+        lock.unlock()
+    }
+
     func cancel() {
         lock.lock()
         cancelled=true
         pending=nil
+        inFlightToken=0
         lock.unlock()
     }
 }
@@ -888,6 +931,9 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         do {
             if showHUD || hud.report != nil, let receipt=pendingReceipt {
                 hud.track(drawable,received:receipt)
+            }
+            if !panelCheck && !latencyTest && !testing {
+                presenter?.trackPresented(drawable)
             }
             if let sound=renderer.canvas.audio,let stamp=renderer.frame?.videoTime {
                 drawable.addPresentedHandler { [weak sound] frame in
