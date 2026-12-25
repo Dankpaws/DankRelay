@@ -14,7 +14,6 @@ let noSync = CommandLine.arguments.contains("--no-sync")
 let testFullScreen = latencyTest && CommandLine.arguments.contains("--fullscreen")
 let testLarge = latencyTest && CommandLine.arguments.contains("--large")
 let useAudio = plasma && !panelCheck && !latencyTest
-let useHistory = useAudio && !CommandLine.arguments.contains("--window-test")
 func argValue(_ flag: String) -> String? {
     guard let i = CommandLine.arguments.firstIndex(of: flag), i + 1 < CommandLine.arguments.count else { return nil }
     return CommandLine.arguments[i + 1]
@@ -25,16 +24,20 @@ let remoteScriptPath = argValue("--remote-path") ??
     UserDefaults.standard.string(forKey: "RemotePath")
 
 func session(_ verify: Bool, host: String = defaultRemoteHost, av1: Bool = false, quic: Bool = false,
-             width w: Int = defaultWidth, height h: Int = defaultHeight) -> Process {
+             width w: Int = defaultWidth, height h: Int = defaultHeight,
+             desktop: DesktopEnvironment? = nil) -> Process {
+    let isPlasma = desktop.map { $0 == .plasma } ?? plasma
+    let useAudio = isPlasma && !panelCheck && !latencyTest
+    let useHistory = useAudio && !CommandLine.arguments.contains("--window-test")
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
     let ssh = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5",
                "-o", "ServerAliveCountMax=2", "-o","IPQoS=lowdelay", host]
     let script = verify ? ".local/share/dankrelay/preview1/stream.py" :
-        (remoteScriptPath ?? ".local/share/dankrelay/\(plasma ? "plasma1" : "desktop1")/desktop.py")
+        (remoteScriptPath ?? ".local/share/dankrelay/\(isPlasma ? "plasma1" : "desktop1")/desktop.py")
     task.arguments = ssh + ["python3", script]
-    task.arguments! += verify ? ["--verify"] : (plasma ? ["--hybrid","--plasma"] : ["--hybrid"])
+    task.arguments! += verify ? ["--verify"] : (isPlasma ? ["--hybrid","--plasma"] : ["--hybrid"])
     if !verify { task.arguments! += ["--width", "\(w)", "--height", "\(h)"] }
     if panelCheck && !verify { task.arguments!.append("--panel-check") }
     if useAudio && !verify {
@@ -451,12 +454,17 @@ final class PerformanceHUD: NSTextField {
     }
 }
 
+private extension PerformanceHUD {
+    var latestVideoCodec: String? { codec.isEmpty ? nil : codec.components(separatedBy: " · ").first }
+}
+
 final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDelegate {
     let hud=PerformanceHUD(labelWithString:"")
     var showHUD=CommandLine.arguments.contains("--hud")
     var pendingReceipt:Double?
     @objc func toggleHUD(_ item:NSMenuItem) {
         showHUD.toggle()
+        sessionBar.sync(self)
         item.state=showHUD ? .on : .off
         if hud.report != nil { hud.isHidden = !showHUD }
         else { hud.show(showHUD && renderer != nil) }
@@ -464,6 +472,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     var muted=false
     @objc func toggleMute(_ item:NSMenuItem) {
         muted.toggle()
+        sessionBar.sync(self)
         item.state=muted ? .on : .off
         renderer?.canvas.audio?.setMuted(muted)
     }
@@ -471,9 +480,12 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     var window: NSWindow!
     let screen = RemoteScreen()
     let gamepad = GamepadBridge()
-    let status = NSTextField(labelWithString: "GPU Desktop")
-    let hostField = NSComboBox()
-    let button = NSButton(title: "Connect", target: nil, action: nil)
+    let sessionBar = SessionBar()
+    var status: NSTextField { sessionBar.status }
+    var hub: HubView?
+    var currentHost: HostProfile?
+    var sessionCodec: String? { hud.latestVideoCodec }
+    var hubShortcut: Any?
     var active: Process?
     var renderer: Renderer?
     let testing = CommandLine.arguments.contains("--window-test")
@@ -486,10 +498,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     // out directly in full screen instead of compositing it first.
     func updateBar() {
         let hide=fullScreen && renderer != nil
-        button.isHidden=hide
-        hostField.isHidden=hide
-        hostField.isEnabled=(active == nil && retry == nil)
-        status.isHidden=hide
+        sessionBar.isHidden = hide
+        updateSessionChrome()
         (hide ? barTop : fullTop).isActive=false
         (hide ? fullTop : barTop).isActive=true
         // Sync off only helps, and is only used, when the layer owns the screen.
@@ -523,7 +533,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     }
     var resolutionMode = ResolutionMode(rawValue: UserDefaults.standard.string(forKey: "ResolutionMode") ?? "") ?? .auto
     var resolutionItems = [NSMenuItem]()
-    func targetResolution() -> (Int, Int) {
+    func targetResolution(_ requestedMode: String? = nil) -> (Int, Int) {
+        let resolutionMode = requestedMode.flatMap(ResolutionMode.init(rawValue:)) ?? self.resolutionMode
         func align(_ v: Double, _ lo: Int, _ hi: Int) -> Int {
             max(lo, min(hi, Int(v.rounded()))) & ~15
         }
@@ -567,15 +578,32 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
         let appMenu = NSMenu()
-        if plasma {
+        let interactive = !testing && !latencyTest && !CommandLine.arguments.contains("--hud-test")
+        if interactive {
+            let home = appMenu.addItem(withTitle: "Show Connection Hub", action: #selector(showHub), keyEquivalent: "0")
+            home.target = self
+            // Register before RemoteScreen forwards Command shortcuts to Linux.
+            hubShortcut = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.window?.isKeyWindow == true, self.renderer != nil,
+                      event.charactersIgnoringModifiers == "0",
+                      event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else { return event }
+                self.showHub()
+                return nil
+            }
+        }
+        if plasma || interactive {
             let stats=appMenu.addItem(withTitle:"Show Performance Overlay",action:#selector(toggleHUD(_:)),keyEquivalent:"h")
+            sessionBar.overlayItem = stats
             stats.target=self
             stats.keyEquivalentModifierMask=[.control,.option]
             stats.state=showHUD ? .on : .off
-            if useAudio {
+            if useAudio || interactive {
                 let mute=appMenu.addItem(withTitle:"Mute Desktop Audio",action:#selector(toggleMute(_:)),keyEquivalent:"")
+                sessionBar.muteItem = mute
                 mute.target=self
             }
+        }
+        if plasma {
             screen.installShortcuts()
             screen.notice = { [weak self] text in self?.status.stringValue=text }
             let swap = appMenu.addItem(withTitle:"Swap Command and Control",action:#selector(swapKeys(_:)),keyEquivalent:"")
@@ -647,6 +675,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         window.delegate = self
         window.acceptsMouseMovedEvents = true
         screen.captureChanged = { [weak self] captured in
+            if let self { self.sessionBar.sync(self) }
             self?.status.stringValue = captured ? "Mouse captured  ·  ⌃⌥G to release" :
                 "GPU Desktop  ·  ⌃⌥G to capture mouse"
         }
@@ -663,17 +692,9 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             layer.maximumDrawableCount = 3
             if noSync { layer.displaySyncEnabled = false }
         }
-        hostField.stringValue = defaultRemoteHost
-        hostField.placeholderString = "SSH host"
-        hostField.completes = true
-        let savedHosts = UserDefaults.standard.stringArray(forKey: "RecentHosts") ?? [defaultRemoteHost]
-        hostField.addItems(withObjectValues: savedHosts)
-        hostField.controlSize = .regular
-        hostField.target = self
-        hostField.action = #selector(toggle)
+        if interactive { sessionBar.configure(self) }
         gamepad.onLine = { [weak self] line in self?.screen.sendGamepad(line) }
         gamepad.start()
-        button.target = self; button.action = #selector(toggle)
         let root = window.contentView!
         hud.isHidden=true
         hud.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
@@ -686,7 +707,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         hud.layer?.backgroundColor=NSColor.black.withAlphaComponent(0.78).cgColor
         hud.layer?.cornerRadius=6
         hud.alignment = .center
-        for item in [screen,hostField,button,status] as [NSView] {
+        for item in [screen,sessionBar] as [NSView] {
             item.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(item)
         }
@@ -697,20 +718,17 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             hud.trailingAnchor.constraint(equalTo:screen.trailingAnchor,constant:-10),
             hud.widthAnchor.constraint(equalToConstant:340),
             hud.heightAnchor.constraint(equalToConstant:38),
-            button.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-14),
-            button.topAnchor.constraint(equalTo:root.topAnchor,constant:10),
-            hostField.trailingAnchor.constraint(equalTo:button.leadingAnchor,constant:-8),
-            hostField.centerYAnchor.constraint(equalTo:button.centerYAnchor),
-            hostField.widthAnchor.constraint(equalToConstant:160),
-            status.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:18),
-            status.centerYAnchor.constraint(equalTo:button.centerYAnchor),
-            status.trailingAnchor.constraint(lessThanOrEqualTo:hostField.leadingAnchor,constant:-10),
+            sessionBar.topAnchor.constraint(equalTo: root.topAnchor),
+            sessionBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            sessionBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            sessionBar.heightAnchor.constraint(equalToConstant: 44),
             screen.leadingAnchor.constraint(equalTo:root.leadingAnchor),
             screen.trailingAnchor.constraint(equalTo:root.trailingAnchor),
             screen.bottomAnchor.constraint(equalTo:root.bottomAnchor)])
-        barTop=screen.topAnchor.constraint(equalTo:button.bottomAnchor,constant:10)
+        barTop=screen.topAnchor.constraint(equalTo:sessionBar.bottomAnchor)
         fullTop=screen.topAnchor.constraint(equalTo:root.topAnchor)
         barTop.isActive=true
+        if interactive { installHub(in: root) }
         window.center()
         if CommandLine.arguments.contains("--hud-test") {
             hud.verify()
@@ -832,40 +850,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     }
     @objc func refreshDesktop() { screen.refresh() }
     @objc func endSession() {
-        guard renderer != nil, active != nil else {
-            status.stringValue="Connect to the desktop before ending it."
-            return
-        }
-        screen.reset()
-        let alert=NSAlert()
-        alert.messageText="End the Linux desktop session?"
-        alert.informativeText="This closes all apps in the \(plasma ? "Plasma" : "IceWM") session. Unsaved work will be lost. Disconnect keeps your apps running."
-        alert.addButton(withTitle:"Cancel")
-        alert.addButton(withTitle:"End Session").hasDestructiveAction=true
-        guard alert.runModal() == .alertSecondButtonReturn, active != nil else { return }
-        toggle()
-        button.isEnabled=false
-        status.stringValue="Ending session…"
-        let rawHost = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remoteHost = rawHost.isEmpty ? defaultRemoteHost : rawHost
-        guard !remoteHost.isEmpty else {
-            status.stringValue = "Enter an SSH host (e.g. user@linux-host)"
-            return
-        }
-        DispatchQueue.global().async {
-            let task=Process()
-            task.executableURL=URL(fileURLWithPath:"/usr/bin/ssh")
-            task.arguments=["-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes",
-                "-o","ConnectTimeout=6",remoteHost,"systemctl","--user","stop",plasma ? "dankrelay-plasma" : "dankrelay-desktop"]
-            task.standardInput=FileHandle.nullDevice
-            let ok: Bool
-            do { try task.run(); task.waitUntilExit(); ok=task.terminationStatus==0 }
-            catch { ok=false }
-            DispatchQueue.main.async {
-                self.button.isEnabled=true
-                self.status.stringValue=ok ? "Session ended" : "Could not confirm session shutdown"
-            }
-        }
+        if let currentHost, renderer != nil { confirmEnd(currentHost) }
     }
     // After a drop, try again with growing pauses for about five minutes.
     func reconnect(_ reason:String) -> Bool {
@@ -878,7 +863,6 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             self?.connect()
         }
         retry=work
-        button.title="Cancel"
         status.stringValue="\(reason). Reconnecting…"
         DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
         return true
@@ -887,8 +871,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         if let work=retry {
             work.cancel()
             retry=nil
+            status.stringValue="Disconnected"
             updateBar()
-            button.title="Connect"; status.stringValue="Disconnected"
             return
         }
         if let task = active {
@@ -898,8 +882,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             active = nil; renderer = nil
             hud.disconnect()
             screen.isHidden = true
+            status.stringValue = "Disconnected"
             updateBar()
-            button.title = "Connect"; status.stringValue = "Disconnected"
             return
         }
         failures=0
@@ -907,34 +891,32 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     }
     func connect() {
         connectedAt=0
-        let rawHost = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remoteHost = rawHost.isEmpty ? defaultRemoteHost : rawHost
+        let remoteHost = currentHost?.sshTarget ?? defaultRemoteHost
         guard !remoteHost.isEmpty else {
-            status.stringValue = "Enter an SSH host (e.g. user@linux-host)"
+            status.stringValue = "Enter a valid SSH host"
             return
         }
-        UserDefaults.standard.set(remoteHost, forKey: "RemoteHost")
-        var recents = (UserDefaults.standard.stringArray(forKey: "RecentHosts") ?? []).filter { $0 != remoteHost }
-        recents.insert(remoteHost, at: 0)
-        if recents.count > 8 { recents = Array(recents.prefix(8)) }
-        UserDefaults.standard.set(recents, forKey: "RecentHosts")
-        hostField.removeAllItems()
-        hostField.addItems(withObjectValues: recents)
-        hostField.stringValue = remoteHost
-        let (targetW, targetH) = targetResolution()
-        let useAV1 = preferAV1
-        let useQuic = preferQUIC && !panelCheck && !latencyTest
-        let task = session(false, host: remoteHost, av1: useAV1, quic: useQuic, width: targetW, height: targetH)
+        let (targetW, targetH) = targetResolution(overrides?.resolutionMode)
+        let useAV1 = overrides?.preferAV1 ?? preferAV1
+        let useQuic = (overrides?.preferQUIC ?? preferQUIC) && !panelCheck && !latencyTest &&
+            !CommandLine.arguments.contains("--ssh")
+        let maxBitrateMbps = min(100, max(1, overrides?.maxBitrateMbps ?? self.maxBitrateMbps))
+        let desktop = currentHost?.desktopEnvironment
+        let isPlasma = desktop.map { $0 == .plasma } ?? plasma
+        let useAudio = isPlasma && !panelCheck && !latencyTest
+        let useHistory = useAudio && !testing
+        let task = session(false, host: remoteHost, av1: useAV1, quic: useQuic,
+                           width: targetW, height: targetH, desktop: desktop)
         let initiallyMuted=muted
         active = task
+        status.stringValue = "Connecting to \(remoteHost)…"
         updateBar()
-        button.title = "Disconnect"; status.stringValue = "Connecting to \(remoteHost)…"
         DispatchQueue.global(qos:.userInitiated).async { [self] in
             var result = "Desktop session ended"
             var dropped=false
             do {
                 let canvas = try Canvas()
-                canvas.pipeline = plasma && !CommandLine.arguments.contains("--serial")
+                canvas.pipeline = isPlasma && !CommandLine.arguments.contains("--serial")
                 if useAudio {
                     let sound=DesktopAudio()
                     sound.setMuted(initiallyMuted)
@@ -1020,14 +1002,15 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                 self.hud.disconnect()
                 self.screen.isHidden = true
                 self.active = nil
+                self.status.stringValue = message
+                if lost { _ = self.reconnect(message) }
                 self.updateBar()
-                if lost && self.reconnect(message) { return }
-                self.button.title = "Connect"; self.status.stringValue = message
             }
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ notification: Notification) {
+        if let hubShortcut { NSEvent.removeMonitor(hubShortcut) }
         screen.reset()
         if let task = active, task.isRunning { task.terminate() }
     }
