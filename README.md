@@ -66,7 +66,8 @@ mv "DankRelay Plasma.app" "$HOME/Applications/"
 ### 3. Connect
 
 1. Open **DankRelay Plasma** on your Mac.
-2. Enter your SSH host or `~/.ssh/config` alias in the top bar (e.g. `user@linux-host`) and click **Connect**.
+2. In the Connection Hub, choose **+ Add Machine** to save an SSH target and desktop environment, or **Import from ~/.ssh/config** to add an alias. Click **Connect** or double-click the machine.
+   - **Show Connection Hub** (`⌘0`) disconnects the viewer. The Hub checks saved targets over SSH when opened or refreshed. Profiles live in `~/Library/Application Support/DankRelay/hosts.json`.
    - **Disconnect** leaves your Linux apps running so you can reconnect. **End Linux Session** closes them. A newer viewer automatically takes over from a stale one.
 3. App menu options:
    - **Use AV1 Video**: switches live between HEVC and 10-bit AV1 without restarting the desktop. Both endpoints must support the selected codec (if AV1 initialization fails on the host, the encoder falls back to HEVC).
