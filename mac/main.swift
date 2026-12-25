@@ -90,8 +90,13 @@ func run(_ task: Process, _ canvas: Canvas, tryQuic: Bool = false,
                                        fingerprint: String(parts[3]), token: String(parts[4])) {
             quic = q
             canvas.transport = "QUIC"
+            // QUIC audio arrives on a separate queue. Publish its codec on the receive thread.
+            let audioLock = NSLock()
+            var audioCodec:String?
             q.onAudio = { [weak canvas] time, data, isOpus in
-                canvas?.audioCodec = isOpus ? "Opus" : "PCM"
+                audioLock.lock()
+                audioCodec = isOpus ? "Opus" : "PCM"
+                audioLock.unlock()
                 canvas?.audio?.receive(time, data, opus: isOpus)
             }
             q.onAudioOff = { [weak canvas] in canvas?.audio?.onError?() }
@@ -99,7 +104,12 @@ func run(_ task: Process, _ canvas: Canvas, tryQuic: Bool = false,
             q.onClipboardError = { [weak canvas] in canvas?.clipboardError?() }
             onTransport?(q)
             do {
-                try canvas.consume(q.videoHandle, present: present)
+                try canvas.consume(q.videoHandle) {
+                    audioLock.lock()
+                    canvas.audioCodec = audioCodec
+                    audioLock.unlock()
+                    try present()
+                }
             } catch {
                 if q.detached { throw Detached() }
                 throw error
@@ -115,6 +125,7 @@ func run(_ task: Process, _ canvas: Canvas, tryQuic: Bool = false,
 }
 
 final class Renderer {
+    var frame:FrameUpdate?
     var probeCommand:MTLCommandBuffer?
     let canvas: Canvas
     let pipeline: MTLRenderPipelineState
@@ -149,13 +160,14 @@ final class Renderer {
               let encoder = command.makeRenderCommandEncoder(descriptor: pass)
         else { throw Failure("Display unavailable") }
         let w = Double(target.width), h = Double(target.height)
-        let cw = Double(canvas.width), ch = Double(canvas.height)
+        let texture = frame?.texture ?? canvas.texture
+        let cw = Double(texture.width), ch = Double(texture.height)
         let scale = latencyTest && !testFullScreen && !testLarge ? min(80.0/cw,h/ch) : min(w/cw, h/ch)
         let dw = cw*scale, dh = ch*scale
         encoder.setViewport(MTLViewport(originX: (w-dw)/2, originY: (h-dh)/2,
                                         width: dw, height: dh, znear: 0, zfar: 1))
         encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentTexture(canvas.texture, index: 0)
+        encoder.setFragmentTexture(texture, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         if let drawable { command.present(drawable) }
@@ -336,6 +348,115 @@ final class LatencyProbe {
     }
 }
 
+// Snapshot mutable canvas state before the decoder advances or replaces the texture.
+// Blits and draws still use the same Metal command queue.
+struct FrameUpdate {
+    let texture:MTLTexture
+    let videoTime:Double?, receivedAt:Double
+    let videoCodec:String, audioCodec:String?, transport:String
+    var bytes:Int, video:Int, patches:Int
+
+    init(_ canvas:Canvas) {
+        texture=canvas.texture
+        videoTime=canvas.videoTime
+        receivedAt=canvas.receivedAt
+        videoCodec=canvas.videoCodec
+        audioCodec=canvas.audioCodec
+        transport=canvas.transport
+        bytes=canvas.payloadSize
+        video=canvas.lastVideo ? 1 : 0
+        patches=1-video
+    }
+}
+
+// One pending slot and at most two unpresented drawables in CoreAnimation's FIFO:
+// 1 misses WindowServer's composition deadline (30 Hz), while 3 lets bursts pile
+// up to 55-60 ms of swapchain latency.
+final class FramePresenter {
+    private let lock=NSLock()
+    private var pending:FrameUpdate?
+    private var scheduled=false
+    private var inFlight=[UInt64:Double]()
+    private var nextToken:UInt64=0
+    private var cancelled=false
+    private let maxInFlight=2
+    private let draw:(FrameUpdate)->Void
+
+    init(draw:@escaping (FrameUpdate)->Void) { self.draw=draw }
+
+    private func pruneStaleLocked(_ now:Double) {
+        if !inFlight.isEmpty {
+            inFlight=inFlight.filter { now - $0.value <= 0.1 }
+        }
+    }
+
+    private func scheduleLocked() {
+        guard !cancelled, !scheduled, inFlight.count < maxInFlight, pending != nil else { return }
+        scheduled=true
+        DispatchQueue.main.async { [weak self] in self?.drain() }
+    }
+
+    func submit(_ frame:FrameUpdate) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled else { throw Failure("Disconnected") }
+        var latest=frame
+        if let previous=pending {
+            latest.bytes+=previous.bytes
+            latest.video+=previous.video
+            latest.patches+=previous.patches
+        }
+        pending=latest
+        pruneStaleLocked(CACurrentMediaTime())
+        scheduleLocked()
+    }
+
+    private func drain() {
+        lock.lock()
+        if cancelled || pending == nil {
+            scheduled=false
+            lock.unlock()
+            return
+        }
+        let frame=pending!
+        pending=nil
+        lock.unlock()
+        draw(frame)
+        lock.lock()
+        scheduled=false
+        scheduleLocked()
+        lock.unlock()
+    }
+
+    func trackPresented(_ drawable:CAMetalDrawable) {
+        lock.lock()
+        if cancelled { lock.unlock(); return }
+        nextToken &+= 1
+        if nextToken == 0 { nextToken = 1 }
+        let token=nextToken
+        inFlight[token]=CACurrentMediaTime()
+        lock.unlock()
+        drawable.addPresentedHandler { [weak self] _ in
+            self?.didPresent(token)
+        }
+    }
+
+    private func didPresent(_ token:UInt64) {
+        lock.lock()
+        inFlight.removeValue(forKey: token)
+        scheduleLocked()
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled=true
+        pending=nil
+        inFlight.removeAll()
+        lock.unlock()
+    }
+}
+
 // One sample per stream update. AppKit redraws must not inflate the rate.
 final class PerformanceHUD: NSTextField {
     override func hitTest(_ point:NSPoint) -> NSView? { nil }
@@ -343,6 +464,7 @@ final class PerformanceHUD: NSTextField {
     private var bytes=0, video=0, patches=0
     private var delays=[Double](), gaps=[Double]()
     private var codec=""
+    private var lastVideoCodec:String?, lastAudioCodec:String?, lastTransport:String?
     private var timer:Timer?
     private var generation=0
     var report:(([Int])->Void)?
@@ -365,6 +487,7 @@ final class PerformanceHUD: NSTextField {
     func disconnect() {
         report=nil
         codec=""
+        lastVideoCodec=nil; lastAudioCodec=nil; lastTransport=nil
         show(false)
     }
     private func reset(_ now:Double) {
@@ -373,12 +496,18 @@ final class PerformanceHUD: NSTextField {
         delays.removeAll(keepingCapacity:true)
         gaps.removeAll(keepingCapacity:true)
     }
-    func record(_ canvas:Canvas) {
-        bytes+=canvas.payloadSize
-        if canvas.lastVideo { video+=1 } else { patches+=1 }
-        var parts = [canvas.videoCodec]
-        if let a = canvas.audioCodec { parts.append(a) }
-        parts.append(canvas.transport)
+    func record(_ frame:FrameUpdate) {
+        bytes+=frame.bytes
+        video+=frame.video
+        patches+=frame.patches
+        guard lastVideoCodec != frame.videoCodec || lastAudioCodec != frame.audioCodec ||
+              lastTransport != frame.transport else { return }
+        lastVideoCodec=frame.videoCodec
+        lastAudioCodec=frame.audioCodec
+        lastTransport=frame.transport
+        var parts = [frame.videoCodec]
+        if let a = frame.audioCodec { parts.append(a) }
+        parts.append(frame.transport)
         codec = parts.joined(separator: " · ")
     }
     func track(_ drawable:CAMetalDrawable, received:Double) {
@@ -454,6 +583,7 @@ final class PerformanceHUD: NSTextField {
 final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDelegate {
     let hud=PerformanceHUD(labelWithString:"")
     var showHUD=CommandLine.arguments.contains("--hud")
+    private var presenter:FramePresenter?
     var pendingReceipt:Double?
     @objc func toggleHUD(_ item:NSMenuItem) {
         showHUD.toggle()
@@ -782,11 +912,28 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             else { self.testConnection() }
         }
     }
+    private func present(_ frame:FrameUpdate) {
+        renderer?.frame=frame
+        let size=CGSize(width:frame.texture.width,height:frame.texture.height)
+        if screen.canvasSize != size { screen.canvasSize=size }
+        let tracking=showHUD || hud.report != nil
+        if tracking {
+            hud.record(frame)
+            pendingReceipt=frame.receivedAt
+        }
+        screen.draw()
+        if tracking { pendingReceipt=nil }
+    }
     func draw(in view: MTKView) {
         guard let renderer, let drawable = view.currentDrawable else { return }
         do {
-            if let receipt=pendingReceipt { hud.track(drawable,received:receipt) }
-            if let sound=renderer.canvas.audio,let stamp=renderer.canvas.videoTime {
+            if showHUD || hud.report != nil, let receipt=pendingReceipt {
+                hud.track(drawable,received:receipt)
+            }
+            if !panelCheck && !latencyTest && !testing {
+                presenter?.trackPresented(drawable)
+            }
+            if let sound=renderer.canvas.audio,let stamp=renderer.frame?.videoTime {
                 drawable.addPresentedHandler { [weak sound] frame in
                     sound?.displayed(stamp,at:frame.presentedTime)
                 }
@@ -895,6 +1042,8 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
             gamepad.reset()
             screen.attach(nil)
             if task.isRunning { task.terminate() }
+            presenter?.cancel()
+            presenter=nil
             active = nil; renderer = nil
             hud.disconnect()
             screen.isHidden = true
@@ -926,6 +1075,12 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
         let useQuic = preferQUIC && !panelCheck && !latencyTest
         let task = session(false, host: remoteHost, av1: useAV1, quic: useQuic, width: targetW, height: targetH)
         let initiallyMuted=muted
+        let interactive = !panelCheck && !latencyTest && !testing
+        let frames=FramePresenter { [weak self] frame in
+            guard let self, self.active === task else { return }
+            self.present(frame)
+        }
+        presenter=frames
         active = task
         updateBar()
         button.title = "Disconnect"; status.stringValue = "Connecting to \(remoteHost)…"
@@ -961,7 +1116,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                 }
                 let input=(task.standardInput as! Pipe).fileHandleForWriting
                 var activeQuic: QuicSession?
-                // Submit the draw for this canvas before applying the next update.
+                var attached=false
                 let until=ProcessInfo.processInfo.systemUptime+180
                 let initialCmd = "\(useAV1 ? "V1" : "V0")\nG\(targetW) \(targetH)\nM\(maxBitrateMbps * 1_000_000)\n"
                 try run(task, canvas, tryQuic: useQuic, onTransport: { q in
@@ -975,12 +1130,16 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                         try? input.write(contentsOf: Data(initialCmd.utf8))
                     }
                 }) {
+                    let frame=FrameUpdate(canvas)
+                    if attached && interactive {
+                        try frames.submit(frame)
+                        return
+                    }
                     let sample = panelCheck && ProcessInfo.processInfo.systemUptime < until
                         ? canvas.panelSample() : nil
                     try DispatchQueue.main.sync {
                         guard self.active === task else { throw Failure("Disconnected") }
-                        self.screen.canvasSize = CGSize(width: canvas.width, height: canvas.height)
-                        if self.renderer !== display {
+                        if !attached {
                             self.renderer = display
                             self.connectedAt=ProcessInfo.processInfo.systemUptime
                             if useHistory {
@@ -1000,22 +1159,20 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
                             self.status.stringValue = "GPU Desktop  ·  ⌃⌥G to capture mouse"
                         }
                         if let sample { self.screen.sendPanelSample(sample) }
-                        if self.showHUD || useHistory {
-                            self.hud.record(canvas)
-                            self.pendingReceipt=canvas.receivedAt
-                        }
-                        self.screen.draw()
-                        self.pendingReceipt=nil
+                        self.present(frame)
                     }
+                    attached=true
                 }
             } catch {
                 result=error.localizedDescription
                 dropped = !(error is Detached)
             }
+            frames.cancel()
             let message = result, lost = dropped
             DispatchQueue.main.async {
                 guard self.active === task else { return }
                 self.screen.attach(nil)
+                self.presenter=nil
                 self.renderer = nil
                 self.hud.disconnect()
                 self.screen.isHidden = true
@@ -1028,6 +1185,7 @@ final class Viewer: NSObject, NSApplicationDelegate, MTKViewDelegate, NSWindowDe
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ notification: Notification) {
+        presenter?.cancel()
         screen.reset()
         if let task = active, task.isRunning { task.terminate() }
     }
