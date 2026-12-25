@@ -85,7 +85,7 @@ class UpdaterTests(unittest.TestCase):
         source.mkdir()
         for name in ("install-desktop.sh", "updater.py"):
             shutil.copy(REPO / name, source)
-        for name in ("desktop.py quic_host.py gamepad_host.py audio_host.py history.py latency.py "
+        for name in ("desktop.py probe_link.py host_diag.py quic_host.py gamepad_host.py audio_host.py history.py latency.py "
                      "plasma-probe.py panel_check.py input_test.py LICENSE plasma-session").split():
             (source / name).touch()
         (source / "VERSION").write_text("1.1.0")

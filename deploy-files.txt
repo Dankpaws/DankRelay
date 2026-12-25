@@ -20,4 +20,8 @@ latency.py
 plasma-probe.py
 panel_check.py
 plasma-session
+VERSION
+updater.py
+probe_link.py
+host_diag.py
 input_test.py

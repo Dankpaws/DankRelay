@@ -10,11 +10,13 @@ fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp ../LICENSE ../updater.py "$app/Contents/Resources/"
 version=$(cat ../VERSION 2>/dev/null || echo 1.0.0)
-payload="$app/Contents/Resources/Host"
-mkdir -p "$payload"
-while IFS= read -r file; do
-    cp "../$file" "$payload/"
-done < ../deploy-files.txt
+if [ -f ../deploy-files.txt ]; then
+    payload="$app/Contents/Resources/Host"
+    mkdir -p "$payload"
+    while IFS= read -r file; do
+        cp "../$file" "$payload/"
+    done < ../deploy-files.txt
+fi
 xcrun swiftc $flags -swift-version 5 -O Stream.swift Audio.swift Quic.swift Gamepad.swift Input.swift HostStore.swift Hub.swift Deploy.swift Updater.swift AutoTune.swift Diagnostics.swift main.swift -o "$app/Contents/MacOS/DankRelay"
 if [ -f make-icon.swift ]; then
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dr-icon.XXXXXX")
