@@ -14,10 +14,72 @@ let evdev: [UInt16:Int] = [
     123:105,124:106,125:108,126:103
 ]
 
+// Only the tail batch can grow. Every other command (including off-main
+// echoes) seals it under the same lock that orders submissions to the queue.
+private final class InputWriter {
+    enum Kind { case relative, scroll }
+    private final class Batch {
+        let kind: Kind
+        var x, y: Double
+        init(_ kind: Kind, _ x: Double, _ y: Double) {
+            self.kind = kind
+            self.x = x
+            self.y = y
+        }
+    }
+    private let queue = DispatchQueue(label:"DankRelay.input",qos:.userInteractive)
+    private let lock = NSLock()
+    private var pending: Batch?
+
+    func enqueue(_ command: @escaping @Sendable () -> Void) {
+        lock.lock()
+        pending = nil
+        queue.async(execute: command)
+        lock.unlock()
+    }
+
+    func motion(_ kind: Kind, x: Double, y: Double, to sink: @escaping (Data) -> Void) {
+        guard x.isFinite, y.isFinite, x != 0 || y != 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        // input.c rejects a whole command if either magnitude exceeds 65535.
+        if let batch = pending, batch.kind == kind,
+           abs(batch.x + x) <= 65535, abs(batch.y + y) <= 65535 {
+            batch.x += x
+            batch.y += y
+            return
+        }
+        let batch = Batch(kind, x, y)
+        pending = batch
+        queue.async { [self] in
+            lock.lock()
+            if pending === batch { pending = nil }
+            lock.unlock()
+            // Detached batches are immutable. Never hold the lock across I/O.
+            switch batch.kind {
+            case .relative:
+                sink(Data("R\(batch.x) \(batch.y)\n".utf8))
+            case .scroll:
+                Self.scroll(0, batch.y, to: sink)
+                Self.scroll(1, batch.x, to: sink)
+            }
+        }
+    }
+
+    private static func scroll(_ axis: Int, _ delta: Double, to sink: (Data) -> Void) {
+        guard let cents = Int(exactly: (abs(delta) * 100).rounded(.toNearestOrEven)), cents != 0 else { return }
+        let sign = delta < 0 ? "-" : ""
+        let pad = cents % 100 < 10 ? "0" : ""
+        sink(Data("P\(axis) \(sign)\(cents / 100).\(pad)\(cents % 100)\n".utf8))
+    }
+
+    func drain() { queue.sync {} }
+}
+
 final class RemoteScreen: MTKView {
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
-    private let writer = DispatchQueue(label:"DankRelay.input",qos:.userInteractive)
+    private let writer = InputWriter()
     var swap = plasma
     var naturalScroll = UserDefaults.standard.object(forKey: "NaturalScroll") as? Bool ?? true
     var notice: ((String)->Void)?
@@ -94,14 +156,19 @@ final class RemoteScreen: MTKView {
     }
     // Safe off the main thread: the serial writer keeps lines whole.
     func echo(_ stamp:UInt64,to handle:FileHandle) {
-        writer.async { try? handle.write(contentsOf:Data("E\(stamp)\n".utf8)) }
+        writer.enqueue { try? handle.write(contentsOf:Data("E\(stamp)\n".utf8)) }
     }
     func echo(_ stamp:UInt64,via write:@escaping (Data)->Void) {
-        writer.async { write(Data("E\(stamp)\n".utf8)) }
+        writer.enqueue { write(Data("E\(stamp)\n".utf8)) }
     }
     private func send(_ line: String) {
         guard let sink else { return }
-        writer.async { sink(Data((line+"\n").utf8)) }
+        writer.enqueue {
+            var data = Data(capacity: line.utf8.count + 1)
+            data.append(contentsOf: line.utf8)
+            data.append(10)
+            sink(data)
+        }
     }
     func reset() {
         if captured {
@@ -111,6 +178,8 @@ final class RemoteScreen: MTKView {
             captureChanged?(false)
         }
         held.removeAll()
+        lastAbsX = nil
+        lastAbsY = nil
         wheel = [0,0]
         send("U")
     }
@@ -134,7 +203,16 @@ final class RemoteScreen: MTKView {
         addTrackingArea(area)
         tracking = area
     }
-    var canvasSize = CGSize(width: defaultWidth, height: defaultHeight)
+    private var lastAbsX, lastAbsY: Int?
+    private var lastViewSize = CGSize.zero
+    var canvasSize = CGSize(width: defaultWidth, height: defaultHeight) {
+        didSet {
+            if canvasSize != oldValue {
+                lastAbsX = nil
+                lastAbsY = nil
+            }
+        }
+    }
     static func position(_ p: CGPoint, _ size: CGSize,
                          canvas: CGSize = CGSize(width: defaultWidth, height: defaultHeight)) -> (Int,Int)? {
         let scale = min(size.width/canvas.width,size.height/canvas.height)
@@ -146,11 +224,19 @@ final class RemoteScreen: MTKView {
     }
     @discardableResult private func move(_ e:NSEvent) -> Bool {
         if captured {
-            if e.deltaX != 0 || e.deltaY != 0 { send("R\(e.deltaX) \(e.deltaY)") }
+            if let sink {
+                writer.motion(.relative, x: Double(e.deltaX), y: Double(e.deltaY), to: sink)
+            }
         } else {
-            guard let (x,y) = Self.position(convert(e.locationInWindow,from:nil),bounds.size,canvas:canvasSize)
+            let size = bounds.size
+            guard let (x,y) = Self.position(convert(e.locationInWindow,from:nil),size,canvas:canvasSize)
             else { return false }
-            send("A\(x) \(y)")
+            if x != lastAbsX || y != lastAbsY || size != lastViewSize {
+                lastAbsX = x
+                lastAbsY = y
+                lastViewSize = size
+                send("A\(x) \(y)")
+            }
         }
         return true
     }
@@ -170,26 +256,26 @@ final class RemoteScreen: MTKView {
     override func otherMouseUp(with e:NSEvent) { button(e,false) }
     override func scrollWheel(with e:NSEvent) {
         let sign = naturalScroll ? -1.0 : 1.0
+        let y = Double(e.scrollingDeltaY) * sign
+        let x = Double(e.scrollingDeltaX) * sign
         if e.hasPreciseScrollingDeltas {
-            for (i,d) in [e.scrollingDeltaY,e.scrollingDeltaX].enumerated() {
-                let v = Double(d) * sign
-                if abs(v) >= 0.05 { send(String(format: "P%d %.2f", i, v)) }
-            }
+            guard let sink else { return }
+            writer.motion(.scroll, x: abs(x) >= 0.05 ? x : 0, y: abs(y) >= 0.05 ? y : 0, to: sink)
             return
         }
-        for (i,d) in [e.scrollingDeltaY,e.scrollingDeltaX].enumerated() {
-            wheel[i] += Double(d) * sign
+        for i in 0..<2 {
+            wheel[i] += i == 0 ? y : x
             let steps = Int(wheel[i])
             wheel[i] -= Double(steps)
             if steps != 0 { send("W\(i) \(steps)") }
         }
     }
+    private static let flags: [UInt16:NSEvent.ModifierFlags] =
+        [56:.shift,60:.shift,58:.option,61:.option,59:.control,62:.control,55:.command,54:.command]
     override func flagsChanged(with e:NSEvent) {
-        let flags: [UInt16:NSEvent.ModifierFlags] =
-            [56:.shift,60:.shift,58:.option,61:.option,59:.control,62:.control,55:.command,54:.command]
         guard let code = modifier(e.keyCode) else { return }
         if code==58 { send("K58 1\nK58 0"); return }
-        guard let flag = flags[e.keyCode] else { return }
+        guard let flag = Self.flags[e.keyCode] else { return }
         let press = e.modifierFlags.contains(flag) && !held.contains(e.keyCode)
         if press { held.insert(e.keyCode) } else { held.remove(e.keyCode) }
         send("K\(code) \(press ? 1 : 0)")
@@ -246,7 +332,7 @@ final class RemoteScreen: MTKView {
         try event(.flagsChanged,55,[])
         try event(.flagsChanged,59,.control)
         try event(.flagsChanged,59,[])
-        writer.sync {}
+        writer.drain()
         try output.fileHandleForWriting.close()
         let expected="K29 1\nC"+Data(text.utf8).base64EncodedString()+"\nK46 1\nK46 0\nK47 1\nK47 0\nK29 0\nK125 1\nK125 0\n"
         guard output.fileHandleForReading.readDataToEndOfFile()==Data(expected.utf8)
@@ -272,7 +358,7 @@ final class RemoteScreen: MTKView {
             send("R30 -10\nR30 -10")
         }
         send(".")
-        writer.sync {}
+        writer.drain()
     }
 }
 
