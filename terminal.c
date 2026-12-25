@@ -36,7 +36,7 @@ static int vblank_fd=-1;
 static int waiting_present,vblank_missed;
 static struct timespec last_vblank;
 static int phase;
-static int desktop,plasma,streaming=1;
+static int desktop,plasma,baseline,streaming=1;
 static struct wlr_buffer *last;
 extern void input_init(struct wl_display *,struct wlr_seat *);
 extern void input_focus(struct wlr_surface *);
@@ -196,7 +196,7 @@ static void capture(struct wlr_surface *s,struct wlr_buffer *b) {
     // producer a short margin before either glReadPixels or the NVENC copy.
     // Concurrent GPU load exposed incomplete desktop frames at 1 ms.
     // Preserve the measured game path while the nested pointer is locked.
-    if(plasma && streaming) usleep(input_locked() || getenv("DR_BASELINE") ? 1000 : 2500);
+    if(plasma && streaming) usleep(input_locked() || baseline ? 1000 : 2500);
     if(desktop) {
         if(last) wlr_buffer_unlock(last);
         last=b;
@@ -320,6 +320,7 @@ int run_app(struct wl_display *d) {
     wlr_data_device_manager_create(d);
     struct wlr_seat *seat=wlr_seat_create(d,"seat0");
     desktop=getenv("DR_INTERACTIVE")!=NULL;
+    baseline=getenv("DR_BASELINE")!=NULL;
     plasma=getenv("DR_PLASMA")!=NULL;
     if(plasma) {
         new_surface.notify=watch_surface;
