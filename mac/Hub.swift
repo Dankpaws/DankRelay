@@ -306,6 +306,16 @@ final class HubView: NSView, NSSearchFieldDelegate {
     }
     required init?(coder: NSCoder) { fatalError("Programmatic only") }
 
+    func upsertDeployedHost(address: String, environment: DesktopEnvironment) -> HostProfile {
+        if let existing = store.profiles.first(where: { $0.sshTarget == address && $0.desktopEnvironment == environment }) {
+            return existing
+        }
+        let profile = HostProfile(displayName: address, sshTarget: address, desktopEnvironment: environment)
+        try? store.save(profile)
+        refreshStatus()
+        return profile
+    }
+
     private func addButton() -> NSButton { primary("+ Add Machine", self, #selector(add)) }
     private func importButton() -> NSButton {
         NSButton(title: "Import from ~/.ssh/config", target: self, action: #selector(showImports(_:)))
