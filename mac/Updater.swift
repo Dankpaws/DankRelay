@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import Darwin
 
-private struct Release: Decodable {
+struct Release: Decodable {
     struct Asset: Decodable {
         let name: String
         let browser_download_url: URL
@@ -34,16 +34,21 @@ private struct Release: Decodable {
     }
 
     var macAsset: Asset? {
+        // The viewer is shared by Windows, Plasma and IceWM. Never select a
+        // host package or an older desktop-specific viewer for a Mac update.
+        if let app = assets.first(where: { $0.name.lowercased() == "dankrelay-macos-arm64.zip" }) {
+            return app
+        }
         let candidates = assets.filter {
             let n = $0.name.lowercased()
+            let words = n.split { !$0.isLetter && !$0.isNumber }
             return (n.hasSuffix(".zip") || n.hasSuffix(".tar.gz")) &&
-                (["mac", "darwin", "osx", ".app", "plasma"].contains(where: { n.contains($0) }) ||
-                 (n.hasPrefix("dankrelay") && n.hasSuffix(".zip"))) &&
-                !n.contains("linux") && !n.contains("src") &&
-                !n.contains("source") && (plasma || !n.contains("plasma"))
+                (["mac", "darwin", "osx", ".app"].contains(where: n.contains) || n == "dankrelay.zip") &&
+                !["linux", "windows", "win32", "win64", "src", "source", "plasma", "icewm",
+                  "desktop", "host", "x86", "intel"].contains(where: n.contains) &&
+                !words.contains("win")
         }
-        return candidates.first { $0.name.lowercased().contains("plasma") == plasma }
-            ?? candidates.first { !$0.name.lowercased().contains("desktop") }
+        return candidates.first
     }
 }
 
@@ -77,10 +82,9 @@ final class UpdateManager: NSObject {
     private let interval: TimeInterval = 43200
     private var timer: Timer?
     private var busy = false
-    private let de = plasma ? "plasma" : "desktop"
     private let repo = ProcessInfo.processInfo.environment["DR_UPDATE_REPO"] ?? "Dankpaws/DankRelay"
     private let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
-    var host: () -> String = { defaultRemoteHost }
+    var host: () -> HostProfile? = { nil }
     var automatic: Bool { defaults.object(forKey: "AutoCheckUpdates") as? Bool ?? true }
 
     func startSchedule() {
@@ -108,12 +112,15 @@ final class UpdateManager: NSObject {
     private func check(manual: Bool) {
         guard !busy, manual || automatic else { return }
         busy = true
-        let remote = host().trimmingCharacters(in: .whitespacesAndNewlines)
+        // Capture one target for both the version check and any subsequent update.
+        let profile = host()
+        let remote = profile?.sshTarget ?? ""
         DispatchQueue.global(qos: .utility).async {
-            let path = ".local/share/dankrelay/\(self.de)1"
-            let query = "cd \(path) && { cat VERSION 2>/dev/null || { test -f desktop.py && echo legacy; }; }"
-            let output = remote.isEmpty ? nil : (try? self.ssh(remote, query))
-            let installed = output?.split(separator: "\n").last.map(String.init)
+            let installed: String? = profile?.linuxDesktop.flatMap { desktop in
+                let path = ".local/share/dankrelay/\(desktop.installName)1"
+                let query = "cd \(path) && { cat VERSION 2>/dev/null || { test -f desktop.py && echo legacy; }; }"
+                return (try? self.ssh(remote, query))?.split(separator: "\n").last.map(String.init)
+            }
             do {
                 guard self.repo.range(of: #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil,
                       let url = URL(string: "https://api.github.com/repos/\(self.repo)/releases/latest")
@@ -124,12 +131,13 @@ final class UpdateManager: NSObject {
                 DispatchQueue.main.async {
                     self.defaults.set(Date().timeIntervalSince1970, forKey: "LastUpdateCheck")
                     self.startSchedule()
-                    self.present(release, remote, installed, manual)
+                    let sameHost = self.host()?.id == profile?.id
+                    self.present(release, sameHost ? profile : nil, sameHost ? installed : nil, manual)
                 }
             } catch {
                 DispatchQueue.main.async {
                     self.busy = false
-                    if let version = installed, version != self.current,
+                    if self.host()?.id == profile?.id, let version = installed, version != self.current,
                        manual || (self.automatic && self.defaults.string(forKey: "SkippedUpdateVersion") == nil) {
                         let alert = NSAlert()
                         alert.messageText = "DankRelay versions differ"
@@ -141,7 +149,7 @@ final class UpdateManager: NSObject {
         }
     }
 
-    private func present(_ release: Release, _ remote: String, _ installed: String?, _ manual: Bool) {
+    private func present(_ release: Release, _ profile: HostProfile?, _ installed: String?, _ manual: Bool) {
         defer { busy = false }
         let mac = release.newer(than: current)
         let linux = installed.map { $0 == "legacy" || release.newer(than: $0) } ?? false
@@ -151,9 +159,13 @@ final class UpdateManager: NSObject {
 
         let alert = NSAlert()
         alert.messageText = mac || linux ? "DankRelay \(release.version) is available" :
-            (skew ? "DankRelay versions differ" : "DankRelay is up to date")
-        let status = remote.isEmpty ? "No SSH host selected" : "\(remote) · \(installed ?? "unavailable")"
-        alert.informativeText = "Mac · \(current)\nRemote · \(status)\nLatest release · \(release.version)"
+            (skew ? "DankRelay versions differ" : (installed == nil ? "DankRelay for Mac is up to date" : "DankRelay is up to date"))
+        var lines = ["Mac · \(current)", "Latest release · \(release.version)"]
+        if let profile {
+            lines.append(profile.isWindows ? "Windows host updates are managed on \(profile.displayName)."
+                         : "\(profile.displayName) · \(profile.desktopTitle) · \(installed ?? "unavailable")")
+        }
+        alert.informativeText = lines.joined(separator: "\n")
         if let notes = release.body, !notes.isEmpty {
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 370, height: 135))
             scroll.hasVerticalScroller = true
@@ -183,7 +195,7 @@ final class UpdateManager: NSObject {
         switch choice {
         case .skip: defaults.set(release.version, forKey: "SkippedUpdateVersion")
         case .later: break
-        default: update(release, remote, mac: choice != .host, linux: choice != .mac)
+        default: update(release, mac: choice != .host, host: choice == .mac ? nil : profile)
         }
     }
 
@@ -218,7 +230,7 @@ final class UpdateManager: NSObject {
             host, command], input: input, progress: progress)
     }
 
-    private func update(_ release: Release, _ remote: String, mac: Bool, linux: Bool) {
+    private func update(_ release: Release, mac: Bool, host: HostProfile?) {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 86),
                             styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = "Updating DankRelay to \(release.version)"
@@ -239,12 +251,13 @@ final class UpdateManager: NSObject {
                 .appendingPathComponent(".dankrelay-\(UUID().uuidString)")
             do {
                 let staged: URL? = mac ? (try self.stage(release, work, progress)) : nil
-                if linux {
+                if let host, let de = host.linuxDesktop?.installName {
+                    let remote = host.sshTarget
                     progress("Updating \(remote)…")
                     guard let script = Bundle.main.url(forResource: "updater", withExtension: "py")
                     else { throw Failure("Missing bundled host updater") }
-                    let path = ".local/share/dankrelay/\(self.de)1/updater.py"
-                    let args = "apply --de \(self.de) --target-version \(release.version) --restart-if-idle"
+                    let path = ".local/share/dankrelay/\(de)1/updater.py"
+                    let args = "apply --de \(de) --target-version \(release.version) --restart-if-idle"
                     let command = "export DR_UPDATE_REPO=\(self.repo); " +
                         "if test -f \(path); then python3 \(path) \(args); else python3 - \(args); fi"
                     _ = try self.ssh(remote, command, input: script, progress: progress)
@@ -306,7 +319,7 @@ final class UpdateManager: NSObject {
         try data.write(to: archive)
         // macOS bsdtar supports both zip and tar.gz and rejects escaping paths.
         try run("/usr/bin/tar", ["-xf", archive.path, "-C", contents.path])
-        let name = plasma ? "DankRelay Plasma.app" : "DankRelay.app"
+        let name = "DankRelay.app"
         let roots = try files.contentsOfDirectory(at: contents, includingPropertiesForKeys: nil,
                                                    options: [.skipsHiddenFiles])
         let app: URL
@@ -315,13 +328,13 @@ final class UpdateManager: NSObject {
             guard let root = roots.first(where: { files.fileExists(atPath: $0.appendingPathComponent("mac/build.sh").path) })
             else { throw Failure("Missing Mac build script") }
             let mac = root.appendingPathComponent("mac")
-            try run("/bin/sh", [mac.appendingPathComponent("build.sh").path] + (plasma ? ["--plasma"] : []))
+            try run("/bin/sh", [mac.appendingPathComponent("build.sh").path])
             app = mac.appendingPathComponent(name)
         } else {
             let candidates = ([contents] + roots).map { $0.appendingPathComponent(name) }
             guard let bundle = candidates.first(where: { files.fileExists(atPath: $0.path) })
             else {
-                // Generic archives may ship only one desktop variant.
+                // A generic archive may not contain the Mac viewer.
                 return try stage(release, work.appendingPathComponent("source"), progress, fromSource: true)
             }
             app = bundle

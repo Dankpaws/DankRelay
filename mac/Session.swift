@@ -10,7 +10,9 @@ import SwiftUI
         case ended(String)
     }
     @Published var phase = Phase.connecting
-    @Published var name = ""
+    @Published var host: HostProfile?
+    @Published var triedQUIC = false
+    var name: String { host?.displayName ?? defaultRemoteHost }
     @Published var glimpse: Glimpse?
     @Published var toast = ""
     @Published var live = false
@@ -132,6 +134,7 @@ struct SessionControls: View {
     private var panel: some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(health.rating.rawValue).font(.system(size: 15, weight: .semibold))
+            if let host = model.host { row("Desktop", host.desktopTitle) }
             row("Video", health.codec)
             row("Transport", health.transport)
             row("Frame rate", health.fps.map { "\($0) fps" } ?? "—")
@@ -145,7 +148,7 @@ struct SessionControls: View {
                 .toggleStyle(.switch).controlSize(.mini)
             Button("Diagnostics…") { details = false; viewer?.openDiagnostics() }.buttonStyle(.link)
         }
-        .font(.system(size: 12)).padding(16).frame(width: 230)
+        .font(.system(size: 12)).padding(16).frame(width: 242)
         .preferredColorScheme(.dark)
     }
 }
@@ -170,7 +173,7 @@ struct SessionCover: View {
     }
     @ViewBuilder private var detail: some View {
         switch model.phase {
-        case .connecting: Text(" ")
+        case .connecting: Text(model.host?.desktopTitle ?? "")
         case .tuning(let step): Text(step)
         case .reconnecting(let reason, let until):
             TimelineView(.periodic(from: .now, by: 0.5)) { now in
@@ -178,7 +181,10 @@ struct SessionCover: View {
                 Text(reason + (left > 0 ? "  ·  trying again in \(left) s" : "  ·  trying again…")).monospacedDigit()
             }
         case .failed(let issue): Text(issue.explanation)
-        case .ended: Text("Your Linux apps keep running until you end the sessionUI.")
+        case .ended:
+            Text(model.host?.isWindows == true
+                 ? "Disconnecting leaves the Windows desktop and its apps open."
+                 : "Your Linux apps keep running until you end the session.")
         }
     }
     private func command(_ text: String) -> some View {
@@ -204,7 +210,7 @@ struct SessionCover: View {
         case .failed(let issue):
             Button("Close") { viewer?.closeSession() }.buttonStyle(PillStyle()).keyboardShortcut(.cancelAction)
             Button("Diagnostics") { viewer?.openDiagnostics() }.buttonStyle(PillStyle())
-            if issue.suggestedCommand == nil {
+            if model.triedQUIC && issue.suggestedCommand == nil {
                 Button("Try over SSH") { viewer?.reopen(sshOnly: true) }.buttonStyle(PillStyle())
             }
             Button("Try Again") { viewer?.reopen() }.buttonStyle(PillStyle(prominent: true)).keyboardShortcut(.defaultAction)
@@ -214,18 +220,27 @@ struct SessionCover: View {
         }
     }
     var body: some View {
-        VStack(spacing: 0) {
-            Mark(pulsing: working).frame(width: 72, height: 72).opacity(working ? 1 : 0.6)
-                .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
-            Text(title).font(.system(size: 22, weight: .semibold)).tracking(-0.2).foregroundStyle(.white)
-                .multilineTextAlignment(.center).padding(.top, 26)
-            detail.font(.system(size: 13)).foregroundStyle(.white.opacity(0.66)).lineSpacing(2)
-                .multilineTextAlignment(.center).frame(maxWidth: 460).padding(.top, 8)
-            if case .failed(let issue) = model.phase, let text = issue.suggestedCommand { command(text).padding(.top, 20) }
-            HStack(spacing: 10) { buttons }.controlSize(.large).padding(.top, 26)
+        GeometryReader { space in
+            let compact = space.size.height < 380
+            VStack(spacing: 0) {
+                if !compact {
+                    Mark(pulsing: working).frame(width: 72, height: 72).opacity(working ? 1 : 0.6)
+                        .shadow(color: .black.opacity(0.35), radius: 18, y: 8).padding(.bottom, 26)
+                }
+                Text(title).font(.system(size: 22, weight: .semibold)).tracking(-0.2).foregroundStyle(.white)
+                    .multilineTextAlignment(.center).lineLimit(2)
+                detail.font(.system(size: 13)).foregroundStyle(.white.opacity(0.72)).lineSpacing(2)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 460).padding(.top, 8)
+                if case .failed(let issue) = model.phase, let text = issue.suggestedCommand {
+                    command(text).padding(.top, compact ? 12 : 20)
+                }
+                HStack(spacing: 10) { buttons }
+                    .controlSize(space.size.width < 620 ? .regular : .large).padding(.top, compact ? 18 : 26)
+            }
+            .padding(compact ? 16 : 30)
+            .frame(width: space.size.width, height: space.size.height)
         }
-        .padding(30)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             // While reconnecting, the last frame stays visible underneath.
             if case .reconnecting = model.phase { Color.black.opacity(0.8).ignoresSafeArea() }
@@ -244,6 +259,7 @@ struct ToastView: View {
             .background(.black.opacity(0.78), in: Capsule())
             .overlay { Capsule().strokeBorder(.white.opacity(0.16)) }
             .fixedSize()
+            .padding(.top, model.showHUD ? 40 : 0)
     }
 }
 final class PassthroughView<Content: View>: NSHostingView<Content> {
@@ -253,15 +269,34 @@ final class PassthroughView<Content: View>: NSHostingView<Content> {
 // MARK: Windows
 
 @MainActor extension Viewer {
-    var overrides: HostProfile? { currentHost?.autoMode == false ? currentHost : nil }
+    var currentHost: HostProfile? { sessionUI.host }
+
+    func selectHost(_ host: HostProfile?) {
+        autoTune.applied = nil
+        sessionUI.host = host
+        screen.desktopKeys = host.map { $0.bridge == .plasma } ?? plasma
+        updateSessionMenus?()
+        // An open diagnostics panel must never show a previous machine's results.
+        diagnostics?.close()
+        diagnostics = nil
+        sessionLog = StderrRingBuffer()
+        sessionMessage = ""
+        lastIssue = nil
+    }
     // Sheets belong on whichever window the person is looking at.
-    var front: NSWindow { window.isVisible || hubWindow == nil ? window : hubWindow! }
+    var front: NSWindow {
+        if let hubWindow, hubWindow.isKeyWindow || hubWindow.attachedSheet?.isKeyWindow == true ||
+            !window.isVisible || window.isMiniaturized { return hubWindow }
+        return window
+    }
 
     func installHub() {
         let model = HubModel(environment: plasma ? .plasma : .icewm)
         hub = model
+        model.dismissInactiveDesktop = { [weak self] id in self?.dismissInactiveDesktop(for: id) }
         let view = HubView(model: model, actions: HubActions(
             connect: { [weak self] in self?.open($0) },
+            disconnect: { [weak self] in self?.closeSession() },
             end: { [weak self] in self?.confirmEnd($0) },
             setup: { [weak self] in self?.setupHost() }))
         let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 610),
@@ -330,18 +365,33 @@ final class PassthroughView<Content: View>: NSHostingView<Content> {
         hubWindow?.makeKeyAndOrderFront(nil)
         hub?.refresh()
     }
+    // A failure or end screen can still offer Retry after the link is gone.
+    // Retire that window before an edit, removal or new connection.
+    private var hasConnection: Bool { active != nil || retry != nil || hub?.link != nil }
+    func dismissInactiveDesktop(for id: UUID) {
+        guard currentHost?.id == id, !hasConnection else { return }
+        autoTune.sheet?.dismissProbe()
+        closeSession()
+    }
     func open(_ host: HostProfile) {
-        if window.isVisible {
-            if currentHost?.id != host.id { hub?.say("Close \(currentHost?.displayName ?? "the open desktop") before opening another machine") }
-            window.makeKeyAndOrderFront(nil)
-            return
+        if let currentHost {
+            if hasConnection {
+                guard currentHost.id == host.id else {
+                    hub?.say("Close \(currentHost.displayName) before opening another machine")
+                    return
+                }
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+                return
+            }
+            dismissInactiveDesktop(for: currentHost.id)
         }
-        currentHost = host
+        selectHost(host)
         failures = 0
         connect()
     }
     func reopen(sshOnly: Bool = false) {
-        guard active == nil, retry == nil, autoTune.sheet == nil else { return }
+        guard currentHost != nil, active == nil, retry == nil, autoTune.sheet == nil else { return }
         failures = 0
         connect(sshOnly: sshOnly)
     }
@@ -353,9 +403,8 @@ final class PassthroughView<Content: View>: NSHostingView<Content> {
         guard interactive, !window.isVisible else { return }
         let host = currentHost
         let name = host?.displayName ?? defaultRemoteHost
-        sessionUI.name = name
         sessionUI.glimpse = host.flatMap { hub?.glimpses[$0.id] }
-        window.title = name
+        window.title = host.map { "\(name) — \($0.desktopTitle)" } ?? name
         let (w, h) = targetResolution(overrides?.resolutionMode)
         screen.canvasSize = CGSize(width: w, height: h)
         let saved = "Desktop-\(host?.id.uuidString ?? "default")"
@@ -375,7 +424,7 @@ final class PassthroughView<Content: View>: NSHostingView<Content> {
         stop()
         if let host { hub?.remember(picture, of: host) }
         sessionUI.glimpse = nil
-        currentHost = nil
+        selectHost(nil)
         guard !quitting else { return }
         showHub()
     }
@@ -471,10 +520,11 @@ final class PassthroughView<Content: View>: NSHostingView<Content> {
     }
 
     func confirmEnd(_ host: HostProfile) {
+        guard let desktop = host.linuxDesktop else { return }
         screen.reset()
         let alert = NSAlert()
-        alert.messageText = "End the \(host.desktopEnvironment.title) session on \(host.displayName)?"
-        alert.informativeText = "This closes all Linux apps and discards unsaved work. Closing the window instead keeps your apps running."
+        alert.messageText = "End the \(desktop.title) session on \(host.displayName)?"
+        alert.informativeText = "Apps in this session will close and unsaved work will be lost. To keep your apps running, close the desktop window."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "End Session").hasDestructiveAction = true
         alert.beginSheetModal(for: front) { [weak self] answer in

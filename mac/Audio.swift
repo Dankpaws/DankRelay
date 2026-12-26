@@ -1,6 +1,7 @@
 import Accelerate
 import AVFoundation
 import QuartzCore
+import os
 
 // Only the reader writes a checked-out buffer. A completion can run during
 // player.stop(), so it returns just the slot and never touches DesktopAudio.
@@ -25,6 +26,22 @@ private final class AudioBufferPool: @unchecked Sendable {
     }
 }
 
+// The Metal callback only needs this timing measurement. Keep the player and
+// decoder on the stream reader, even if presentation finishes after disconnect.
+final class PresentationClock: Sendable {
+    private let offset = OSAllocatedUnfairLock<Double?>(initialState: nil)
+    var delay: Double? { offset.withLock { $0 } }
+
+    func displayed(_ host: Double, at local: Double) {
+        guard local > 0 else { return }
+        let age = local - host
+        offset.withLock { value in
+            if let old = value, abs(old - age) < 0.1 { value = old * 0.9 + age * 0.1 }
+            else { value = age }
+        }
+    }
+}
+
 // All scheduling is on the stream reader. The bridge uses one monotonic clock for both tracks.
 final class DesktopAudio {
     private let engine=AVAudioEngine(), player=AVAudioPlayerNode()
@@ -36,7 +53,7 @@ final class DesktopAudio {
     private var opusPacket:AVAudioCompressedBuffer?
     private let lock=NSLock()
     private let audioLock=NSLock()
-    private var presentation:Double?
+    let presentation = PresentationClock()
     private var floorOffset=Double.infinity, next=0.0
     private var disabled=false
     private var muted=false
@@ -79,14 +96,6 @@ final class DesktopAudio {
     }
     func setMuted(_ value:Bool) {
         lock.lock(); muted=value; lock.unlock()
-    }
-    func displayed(_ host:Double, at local:Double) {
-        guard local>0 else { return }
-        lock.lock(); defer { lock.unlock() }
-        let age=local-host
-        if let old=presentation,abs(old-age)<0.1 {
-            presentation=old*0.9+age*0.1
-        } else { presentation=age }
     }
     func stop() {
         audioLock.lock(); defer { audioLock.unlock() }
@@ -155,13 +164,14 @@ final class DesktopAudio {
         audioLock.lock(); defer { audioLock.unlock() }
         guard !disabled else { return }
         lock.lock()
-        let video=presentation, silent=muted
+        let silent=muted
         lock.unlock()
         if silent {
             if engine.isRunning { stopLocked() }
             return
         }
         guard opus || data.isEmpty || data.count>=1920 else { return }
+        let video = presentation.delay
         let now=CACurrentMediaTime()
         if first==0 { first=now }
         floorOffset=min(floorOffset+0.000002,now-host)

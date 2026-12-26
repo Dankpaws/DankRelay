@@ -502,8 +502,15 @@ final class Canvas {
         return "P\(frames+patches) \(edges) \(dark*100/(32*width))"
     }
     var verifyTile: ((MTLRegion, UnsafeBufferPointer<UInt8>) throws -> Void)?
-    func consume(_ input: FileHandle, present: () throws -> Void) throws {
+    func consume(_ input: FileHandle, prefix: [UInt8] = [], present: () throws -> Void) throws {
+        var initial = prefix
         try consume(read: { dst in
+            if !initial.isEmpty {
+                let n = min(dst.count, initial.count)
+                dst.copyBytes(from: initial.prefix(n))
+                initial.removeFirst(n)
+                return n
+            }
             var count: Int
             repeat {
                 count = Darwin.read(input.fileDescriptor, dst.baseAddress, dst.count)

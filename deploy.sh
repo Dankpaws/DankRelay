@@ -52,9 +52,12 @@ if $local_mode; then
 else
     [[ $host =~ ^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "Expected user@linux-host or SSH alias"
 fi
+app=DankRelay.app
+# Retain the installed client's preferences domain across the rename.
+domain=local.dankrelay.plasma
 case "$de" in
-    plasma) folder=plasma1; flag=--plasma; app="DankRelay Plasma.app"; domain=local.dankrelay.plasma ;;
-    icewm) folder=desktop1; flag=; app=DankRelay.app; domain=local.dankrelay.preview ;;
+    plasma) folder=plasma1; flag=--plasma ;;
+    icewm) folder=desktop1; flag= ;;
     *) die "Choose --de plasma or --de icewm" ;;
 esac
 args=(--de "$de" --prefix "$prefix")
@@ -78,7 +81,7 @@ if $dry; then
     echo "PREFIX=$prefix bash ./install-desktop.sh $flag -> ~/.local/share/dankrelay/$folder"
     if $quic; then echo "Install aioquic via uv or pip into $folder/quic_lib"; fi
     echo "Smoke check installed files and desktop.py syntax"
-    if ! $local_mode && $mac; then echo "On macOS: sh mac/build.sh $flag -> ~/Applications/$app (RemoteHost=$host)"; fi
+    if ! $local_mode && $mac; then echo "On macOS: sh mac/build.sh -> ~/Applications/$app (RemoteHost=$host)"; fi
     exit 0
 fi
 
@@ -127,7 +130,8 @@ install_host() {
         [[ -x $dst/icewm && -x $dst/alacritty ]] || die "Incomplete IceWM installation"
     fi
     python3 -m py_compile "$dst/desktop.py"
-    echo "1.0.0" > "$dst/VERSION"
+    # install-desktop.sh copies VERSION alongside the host files.
+    [[ -s $dst/VERSION ]] || die "Missing installed VERSION"
     echo "Host ready. Open $app on the Mac and connect to ${USER:-user}@$(hostname)."
 }
 
@@ -175,11 +179,11 @@ fi
 remote "cd $src && bash ./deploy.sh --local --yes ${args[*]}"
 if $mac && [[ $(uname -s) == Darwin ]]; then
     echo "Building $app"
-    sh mac/build.sh ${flag:+"$flag"}
+    sh mac/build.sh
     mkdir -p "$HOME/Applications"
     ditto "mac/$app" "$HOME/Applications/$app"
     defaults write "$domain" RemoteHost -string "$host"
     defaults write "$domain" RemoteDesktop -string "$de"
-    echo "Open ~/Applications/$app and click Connect."
+    echo "Open ~/Applications/$app and select $host in Machines."
 fi
 if $json; then remote "$probe_cmd --json" < deploy_probe.py >&3; fi

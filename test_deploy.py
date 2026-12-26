@@ -30,7 +30,7 @@ class DeployTest(ScriptCase):
         build = (ROOT / "mac/build.sh").read_text()
         self.assertIn("Deploy.swift", build)
         self.assertIn("deploy-files.txt", build)
-        self.assertIn("Setup New Linux Host…", (ROOT / "mac/Menus.swift").read_text())
+        self.assertIn("Set Up Linux Host…", (ROOT / "mac/Menus.swift").read_text())
         self.assertTrue((ROOT / "mac/Deploy.swift").is_file())
         for file in (ROOT / "deploy-files.txt").read_text().splitlines():
             self.assertTrue((ROOT / file).is_file(), file)
@@ -57,7 +57,7 @@ class DeployTest(ScriptCase):
                 self.assertEqual("mac/build.sh" in plan, target != "--local")
                 if target != "--local":
                     self.assertIn("RemoteHost=" + target, plan)
-                    self.assertIn("DankRelay Plasma.app" if de == "plasma" else "DankRelay.app", plan)
+                    self.assertIn("sh mac/build.sh -> ~/Applications/DankRelay.app", plan)
         out = self.run_script("./deploy.sh", "user@example-host", "--dry-run",
                               "--no-quic", "--no-mac").stdout
         self.assertNotIn("aioquic", out)
@@ -89,6 +89,7 @@ class DeployTest(ScriptCase):
                 report = deploy_probe.probe(args)
                 self.assertIn(manager, report["install_command"])
                 self.assertIn("icewm", report["install_command"])
+                self.assertIn("zlib", report["install_command"])
                 self.assertNotIn("kwin", report["install_command"])
                 self.assertNotIn("pip", report["install_command"])
                 self.assertFalse(report["systemd_user"])
@@ -155,12 +156,13 @@ exec bash -c "$1"''')
 
     def test_tar_install_and_smoke(self):
         base = self.prepare_install()
+        (self.repo / "VERSION").write_text("2027.01.05\n")
         for de, folder in (("plasma", "plasma1"), ("icewm", "desktop1")):
             result = self.deploy("--de", de, "--prefix", str(self.home), "--no-quic", "--json")
             self.assertTrue(json.loads(result.stdout)["ready"])
             self.assertIn("Host ready", result.stderr)
             self.assertFalse((base / "src/.env").exists())
-            self.assertTrue((base / folder / "VERSION").exists())
+            self.assertEqual((base / folder / "VERSION").read_text(), "2027.01.05\n")
             self.assertFalse((base / folder / "quic_lib").exists())
         (self.repo / "desktop.py").write_text("invalid syntax!")
         result = self.deploy("--prefix", str(self.home), "--no-quic", success=False)

@@ -18,4 +18,6 @@ Optional runtime dependencies installed separately:
 - **PyAV** / **FFmpeg** / **libopus** — BSD / LGPL / GPL depending on your distribution build
 - **NumPy** — BSD-3-Clause
 
+The Windows host ZIP contains native executables built with MinGW-w64. The capture probe links [zlib](https://zlib.net/). Windows supplies DXGI, D3D11, Media Foundation and WASAPI. Install Python, NSSM, OpenSSH Server and any virtual display driver separately on the PC.
+
 If you redistribute prebuilt installation bundles rather than building locally from source, include the exact license texts and source-code offers required for the versions installed on your system.

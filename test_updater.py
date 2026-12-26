@@ -49,6 +49,15 @@ class UpdaterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 updater.parse_version(bad)
 
+    def test_calendar_releases(self):
+        self.assertTrue(updater.is_newer("v2026.12.25", "1.0.0"))
+        self.assertTrue(updater.is_newer("v2027.01.05", "2026.12.25"))
+        self.assertTrue(updater.is_newer("v2027.10.02", "2027.09.30"))
+        self.assertFalse(updater.is_newer("v2028.02.29", "2028.02.29"))
+        for bad in ("2027.02.29", "2027.00.04", "2027.13.12"):
+            with self.assertRaises(ValueError):
+                updater.parse_version(bad)
+
     @patch.dict(os.environ, DR_UPDATE_API_URL="https://mirror/latest")
     @patch("updater.urllib.request.urlopen")
     def test_check(self, get):
@@ -157,20 +166,24 @@ class UpdaterTests(unittest.TestCase):
         shutil.copytree(REPO / "mac/icon", mac / "icon")
         for name in ("LICENSE", "updater.py"):
             shutil.copy(REPO / name, self.home)
-        for tool in ("xcrun", "codesign", "plutil"):
+        for tool in ("xcrun", "codesign"):
             stub = self.home / tool
             stub.write_text("#!/bin/sh\nexit 0\n")
             stub.chmod(0o755)
         env = dict(self.env, PATH=str(self.home) + os.pathsep + self.env["PATH"])
-        for version in ("1.0.0", "2.1.3"):
+        for version in ("1.0.0", "2.1.3", "2027.01.05"):
             if version != "1.0.0":
                 (self.home / "VERSION").write_text(version + "\n")
-            for variant in ("", " Plasma"):
-                subprocess.run(["sh", mac / "build.sh"] + (["--plasma"] if variant else []),
+            for flags in ([], ["--plasma"]):
+                subprocess.run(["sh", mac / "build.sh", *flags],
                                check=True, env=env)
-                contents = mac / f"DankRelay{variant}.app/Contents"
+                self.assertEqual(list(mac.glob("*.app")), [mac / "DankRelay.app"])
+                contents = mac / "DankRelay.app/Contents"
                 plist = plistlib.loads((contents / "Info.plist").read_bytes())
                 self.assertEqual(plist["CFBundleShortVersionString"], version)
+                self.assertEqual(plist["CFBundleIdentifier"], "local.dankrelay.plasma")
+                for key in ("CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"):
+                    self.assertEqual(plist[key], "DankRelay")
                 self.assertTrue((contents / "Resources/updater.py").exists())
 
     @patch("updater.exchange", side_effect=OSError("Swap failed"))

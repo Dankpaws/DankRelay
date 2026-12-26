@@ -5,6 +5,7 @@ enum LinkState { case connecting, live, reconnecting }
 @MainActor final class HubModel: ObservableObject {
     private let store: HostStore
     private let environment: DesktopEnvironment
+    private let probe: (HostProfile, @escaping (HostProbeState) -> Void) -> Void
     @Published private(set) var hosts = [HostProfile]()
     @Published private(set) var states = [UUID: HostProbeState]()
     @Published private(set) var glimpses = [UUID: Glimpse]()
@@ -12,13 +13,16 @@ enum LinkState { case connecting, live, reconnecting }
     @Published var link: (id: UUID, state: LinkState)?
     @Published private(set) var notice = ""
     @Published var editing: HostProfile?
+    var dismissInactiveDesktop: ((UUID) -> Void)?
     private var noticeEnd: DispatchWorkItem?
     private var checked = 0.0, generation = UUID()
     private var ending = Set<UUID>()
 
-    init(environment: DesktopEnvironment, store: HostStore? = nil) {
+    init(environment: DesktopEnvironment, store: HostStore? = nil,
+         probe: @escaping (HostProfile, @escaping (HostProbeState) -> Void) -> Void = HostSSH.probe) {
         self.environment = environment
         self.store = store ?? HostStore(environment: environment)
+        self.probe = probe
         reload()
         for host in hosts { glimpses[host.id] = Glimpse(saved: host.id) }
         if let error = self.store.loadError { notice = "Saved machines could not be read. " + error.localizedDescription }
@@ -38,13 +42,17 @@ enum LinkState { case connecting, live, reconnecting }
         noticeEnd = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
-    func blank() -> HostProfile { HostProfile(displayName: "", sshTarget: "", desktopEnvironment: environment) }
+    private func newHost(_ address: String, desktop: DesktopEnvironment) -> HostProfile {
+        HostProfile(displayName: address, sshTarget: address, desktopEnvironment: desktop,
+                    autoMode: AutoTuneSettings().autoMode)
+    }
+    func blank() -> HostProfile { newHost("", desktop: environment) }
     func isNew(_ host: HostProfile) -> Bool { !store.profiles.contains { $0.id == host.id } }
     func state(_ host: HostProfile) -> HostProbeState { states[host.id] ?? .unknown }
     func linkState(_ host: HostProfile) -> LinkState? { link?.id == host.id ? link?.state : nil }
     func verb(_ host: HostProfile) -> String {
         if linkState(host) != nil { return "Show" }
-        if case .online(true) = state(host) { return "Resume" }
+        if !host.isWindows, case .online(true) = state(host) { return "Resume" }
         return "Connect"
     }
     func reachable(_ host: HostProfile) -> Bool {
@@ -52,12 +60,27 @@ enum LinkState { case connecting, live, reconnecting }
         return true
     }
 
+    var canSearch: Bool { hosts.count > 6 }
+    func matching(_ query: String) -> [HostProfile] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSearch, !text.isEmpty else { return hosts }
+        return hosts.filter {
+            $0.displayName.localizedCaseInsensitiveContains(text) || $0.sshTarget.localizedCaseInsensitiveContains(text)
+                || $0.desktopTitle.localizedCaseInsensitiveContains(text)
+        }
+    }
+    func edit(_ host: HostProfile) {
+        guard linkState(host) == nil else { return }
+        dismissInactiveDesktop?(host.id)
+        editing = host
+    }
     func save(_ host: HostProfile) throws {
         let old = store.profiles.first { $0.id == host.id }
         try store.save(host)
         reload()
-        if old?.sshTarget != host.sshTarget || old?.desktopEnvironment != host.desktopEnvironment {
+        if old?.sshTarget != host.sshTarget || old?.linuxDesktop != host.linuxDesktop {
             if old != nil { forget(host) }
+            states[host.id] = .checking
             refresh(force: true)
         }
     }
@@ -78,7 +101,14 @@ enum LinkState { case connecting, live, reconnecting }
         attempt { try save(copy) }
     }
     func delete(_ host: HostProfile) {
-        attempt { try store.delete(host); forget(host); reload() }
+        guard linkState(host) == nil else { return }
+        attempt {
+            try store.delete(host)
+            dismissInactiveDesktop?(host.id)
+            forget(host)
+            states[host.id] = nil
+            reload()
+        }
     }
     private func forget(_ host: HostProfile) {
         glimpses[host.id] = nil
@@ -89,19 +119,20 @@ enum LinkState { case connecting, live, reconnecting }
         return SSHConfigDiscovery.discover().filter { !saved.contains($0.lowercased()) }
     }
     func add(alias: String) {
-        attempt { try save(HostProfile(displayName: alias, sshTarget: alias, desktopEnvironment: environment)) }
+        editing = newHost(alias, desktop: environment)
     }
     // Prefer the saved machine when one matches an address from the command line.
     func host(for address: String) -> HostProfile {
-        store.profiles.first { $0.sshTarget == address && $0.desktopEnvironment == environment }
-            ?? HostProfile(displayName: address, sshTarget: address, desktopEnvironment: environment)
+        let matches = hosts.filter { $0.sshTarget == address }
+        return matches.first { $0.linuxDesktop == environment } ?? matches.first
+            ?? newHost(address, desktop: environment)
     }
-    func upsertDeployedHost(address: String, environment: DesktopEnvironment) -> HostProfile {
-        if let existing = store.profiles.first(where: { $0.sshTarget == address && $0.desktopEnvironment == environment }) {
+    func upsertDeployedHost(address: String, environment: DesktopEnvironment) throws -> HostProfile {
+        if let existing = store.profiles.first(where: { $0.sshTarget == address && $0.linuxDesktop == environment }) {
             return existing
         }
-        let host = HostProfile(displayName: address, sshTarget: address, desktopEnvironment: environment)
-        attempt { try save(host) }
+        let host = newHost(address, desktop: environment)
+        try save(host)
         return host
     }
 
@@ -115,16 +146,16 @@ enum LinkState { case connecting, live, reconnecting }
         for host in hosts {
             // Keep showing the last answer while asking again.
             if states[host.id] == nil { states[host.id] = .checking }
-            HostSSH.probe(host) { [weak self] state in
-                guard let self, current == self.generation else { return }
+            probe(host) { [weak self] state in
+                guard let self, current == self.generation, !self.isNew(host), self.linkState(host) != .live else { return }
                 self.states[host.id] = state
             }
         }
     }
     func connected(_ host: HostProfile) {
-        var host = host
+        var host = hosts.first(where: { $0.id == host.id }) ?? host
         host.lastConnectedAt = Date()
-        states[host.id] = .online(sessionRunning: true)
+        states[host.id] = .online(sessionRunning: !host.isWindows)
         UserDefaults.standard.set(host.sshTarget, forKey: "RemoteHost")
         // A machine opened with --host is not in the list.
         if !isNew(host) { attempt { try save(host) } }
@@ -135,7 +166,7 @@ enum LinkState { case connecting, live, reconnecting }
         glimpse.save(host.id)
     }
     func endSession(_ host: HostProfile) {
-        guard ending.insert(host.id).inserted else { return }
+        guard !host.isWindows, ending.insert(host.id).inserted else { return }
         say("Ending the session on \(host.displayName)…", for: 20)
         HostSSH.stop(host) { [weak self] ok in
             guard let self else { return }
@@ -148,6 +179,7 @@ enum LinkState { case connecting, live, reconnecting }
 
 struct HubActions {
     let connect: (HostProfile) -> Void
+    let disconnect: () -> Void
     let end: (HostProfile) -> Void
     let setup: () -> Void
 }
@@ -165,6 +197,7 @@ private struct MachineStatus: View {
         case nil:
             switch state {
             case .online(let running): return (running ? "Session running" : "Online", Palette.mint, true)
+            case .serviceUnavailable: return (state.title, .orange, false)
             case .offline(let reason): return (reason, .white.opacity(0.35), true)
             case .checking, .unknown: return ("Checking…", .white.opacity(0.35), false)
             }
@@ -200,14 +233,31 @@ private struct MachineMenu: View {
     let remove: () -> Void
     var body: some View {
         let busy = model.linkState(host) != nil
-        Button(busy ? "Show Desktop" : "Connect") { actions.connect(host) }
+        Button(busy ? "Show Desktop" : model.verb(host)) { actions.connect(host) }
         Divider()
-        Button("Edit…") { model.editing = host }.disabled(busy)
+        Button("Edit…") { model.edit(host) }.disabled(busy)
         Button("Duplicate") { model.duplicate(host) }
         Button(host.pinned ? "Unpin" : "Pin to Top") { model.pin(host) }
         Divider()
-        Button("End Linux Session…") { actions.end(host) }
+        if host.isWindows {
+            if busy { Button("Disconnect", action: actions.disconnect) }
+        } else {
+            Button("End Linux Session…") { actions.end(host) }
+        }
         Button("Remove…", role: .destructive, action: remove).disabled(busy)
+    }
+}
+
+private struct DesktopBadge: View {
+    let host: HostProfile
+
+    var body: some View {
+        Text(host.desktopTitle)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.white.opacity(0.85))
+            .padding(.horizontal, 9).padding(.vertical, 3)
+            .background(.white.opacity(0.10), in: Capsule())
+            .fixedSize()
     }
 }
 
@@ -236,10 +286,13 @@ private struct Stage: View {
                 .animation(.spring(duration: 0.4), value: hovering)
                 .onHover { hovering = $0 }
                 .contextMenu { MachineMenu(model: model, host: host, actions: actions, remove: remove) }
-                .accessibilityLabel("\(model.verb(host)) \(host.displayName)")
+                .accessibilityLabel("\(model.verb(host)) \(host.displayName), \(host.desktopTitle)")
                 Text(host.displayName).font(.system(size: 30, weight: .semibold)).tracking(-0.4)
                     .foregroundStyle(.white).lineLimit(1).padding(.top, 30)
-                MachineStatus(host: host, state: model.state(host), link: model.linkState(host)).padding(.top, 7)
+                HStack(spacing: 12) {
+                    DesktopBadge(host: host)
+                    MachineStatus(host: host, state: model.state(host), link: model.linkState(host))
+                }.padding(.top, 7)
                 HStack(spacing: 10) {
                     Button(model.verb(host)) { actions.connect(host) }
                         .buttonStyle(PillStyle(prominent: true)).controlSize(.extraLarge)
@@ -287,8 +340,10 @@ private struct Tile: View {
                         Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.white.opacity(0.45))
                             .accessibilityLabel("Pinned")
                     }
+                    Spacer(minLength: 2)
+                    DesktopBadge(host: host)
                 }
-                .padding(.top, 15).padding(.leading, 6)
+                .padding(.top, 15).padding(.horizontal, 6)
                 MachineStatus(host: host, state: model.state(host), link: model.linkState(host), compact: true)
                     .padding(.top, 4).padding(.leading, 6)
             }
@@ -299,7 +354,7 @@ private struct Tile: View {
         .animation(.spring(duration: 0.35), value: hovering)
         .onHover { hovering = $0 }
         .contextMenu { MachineMenu(model: model, host: host, actions: actions, remove: remove) }
-        .accessibilityLabel("\(model.verb(host)) \(host.displayName)")
+        .accessibilityLabel("\(model.verb(host)) \(host.displayName), \(host.desktopTitle)")
     }
 }
 
@@ -310,12 +365,7 @@ struct HubView: View {
     @State private var removing: HostProfile?
     @State private var aliases = [String]()
 
-    private var shown: [HostProfile] {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? model.hosts : model.hosts.filter {
-            $0.displayName.localizedCaseInsensitiveContains(text) || $0.sshTarget.localizedCaseInsensitiveContains(text)
-        }
-    }
+    private var shown: [HostProfile] { model.matching(query) }
     private func add() { model.editing = model.blank() }
     @ViewBuilder private var addItems: some View {
         Button("Add Machine…", action: add)
@@ -324,13 +374,13 @@ struct HubView: View {
         }
         .disabled(aliases.isEmpty)
         Divider()
-        Button("Set Up New Linux Host…", action: actions.setup)
+        Button("Set Up Linux Host…", action: actions.setup)
     }
     private var bar: some View {
         HStack(spacing: 10) {
             Spacer()
             // Worth its space only once there is something to search through.
-            if model.hosts.count > 6 {
+            if model.canSearch {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.5))
                     TextField("Search", text: $query).textFieldStyle(.plain).foregroundStyle(.white)
@@ -348,13 +398,13 @@ struct HubView: View {
     private var empty: some View {
         VStack(spacing: 0) {
             Mark().frame(width: 84, height: 84).shadow(color: Palette.blue.opacity(0.6), radius: 40)
-            Text("Your Linux desktop, right here").font(.system(size: 28, weight: .semibold)).tracking(-0.4)
+            Text("Your desktops, right here").font(.system(size: 28, weight: .semibold)).tracking(-0.4)
                 .foregroundStyle(.white).padding(.top, 30)
-            Text("Add a machine you can already reach over SSH, or set up a new one.")
+            Text("Add a Windows or Linux machine you can reach over SSH.")
                 .font(.system(size: 14)).foregroundStyle(.white.opacity(0.62)).padding(.top, 9)
             HStack(spacing: 10) {
                 Button("Add Machine", action: add).buttonStyle(PillStyle(prominent: true)).keyboardShortcut(.defaultAction)
-                Button("Set Up New Host", action: actions.setup).buttonStyle(PillStyle())
+                Button("Set Up Linux Host", action: actions.setup).buttonStyle(PillStyle())
             }
             .controlSize(.extraLarge).padding(.top, 28)
         }
@@ -397,6 +447,7 @@ struct HubView: View {
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .onAppear { aliases = model.newAliases }
+        .onChange(of: model.canSearch) { if !model.canSearch { query = "" } }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             aliases = model.newAliases
         }
@@ -404,17 +455,37 @@ struct HubView: View {
         .confirmationDialog("Remove “\(removing?.displayName ?? "")”?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { host in
                 Button("Remove", role: .destructive) { model.delete(host) }
-        } message: { _ in Text("This only removes it from DankRelay. The Linux session keeps running.") }
+        } message: { host in
+            Text(host.isWindows
+                 ? "This removes the PC from DankRelay on this Mac. Your Windows apps stay open."
+                 : "This removes the machine from DankRelay on this Mac. The Linux session keeps running.")
+        }
     }
 }
 
 extension HostProfile: Identifiable {}
 
+// Keep each platform's selection when switching back and forth in the editor.
+struct DraftTuning {
+    private var linux, windows: Bool
+    init(_ host: HostProfile, isNew: Bool) {
+        linux = host.autoMode
+        windows = isNew && !host.isWindows ? true : host.autoMode
+    }
+    subscript(platform: HostPlatform) -> Bool {
+        get { platform == .windows ? windows : linux }
+        set {
+            if platform == .windows { windows = newValue }
+            else { linux = newValue }
+        }
+    }
+}
+
 struct MachineEditor: View {
     @State private var host: HostProfile
     @State private var result: (text: String, color: Color)?
     @State private var testing = UUID()
-    @State private var advanced: Bool
+    @State private var tuning: DraftTuning
     private let original: HostProfile
     private let isNew: Bool
     private let save: (HostProfile) throws -> Void
@@ -422,7 +493,7 @@ struct MachineEditor: View {
 
     init(_ host: HostProfile, isNew: Bool, save: @escaping (HostProfile) throws -> Void) {
         _host = State(initialValue: host)
-        _advanced = State(initialValue: !host.autoMode)
+        _tuning = State(initialValue: DraftTuning(host, isNew: isNew))
         original = host
         self.isNew = isNew
         self.save = save
@@ -438,11 +509,18 @@ struct MachineEditor: View {
                 Section {
                     TextField("SSH address", text: $host.sshTarget, prompt: Text("user@host or alias"))
                     TextField("Name", text: $host.displayName, prompt: Text(target.isEmpty ? "Optional" : target))
-                    Picker("Desktop", selection: $host.desktopEnvironment) {
-                        Text("Plasma").tag(DesktopEnvironment.plasma)
-                        Text("IceWM").tag(DesktopEnvironment.icewm)
+                    Picker("Operating system", selection: $host.system) {
+                        Text("Linux").tag(HostPlatform.linux)
+                        Text("Windows").tag(HostPlatform.windows)
                     }
                     .pickerStyle(.segmented)
+                    if !host.isWindows {
+                        Picker("Desktop", selection: $host.desktopEnvironment) {
+                            Text("Plasma").tag(DesktopEnvironment.plasma)
+                            Text("IceWM").tag(DesktopEnvironment.icewm)
+                        }
+                        .pickerStyle(.segmented)
+                    }
                     HStack {
                         Text(result?.text ?? "Uses your existing SSH key")
                             .foregroundStyle(result?.color ?? .secondary)
@@ -451,15 +529,21 @@ struct MachineEditor: View {
                     }
                 }
                 Section {
-                    Toggle(isOn: Binding(get: { !advanced }, set: { advanced = !$0 })) {
-                        Text("Tune the stream automatically")
-                        Text("Measures your network and picks the best quality")
+                    Toggle(isOn: Binding(get: { tuning[host.system] }, set: { tuning[host.system] = $0 })) {
+                        Text(host.isWindows ? "Use recommended settings" : "Tune the stream automatically")
+                        if tuning[host.system] {
+                            Text(host.isWindows ? "HEVC over SSH · 1920 × 1080 · 15 Mb/s" : "Measures your network and picks the best quality")
+                        }
                     }
-                    if advanced {
-                        Picker("Video", selection: $host.preferAV1) {
-                            Text("App setting").tag(Bool?.none)
-                            Text("AV1").tag(Bool?.some(true))
-                            Text("HEVC").tag(Bool?.some(false))
+                    if !tuning[host.system] {
+                        if host.isWindows {
+                            LabeledContent("Video", value: "HEVC")
+                        } else {
+                            Picker("Video", selection: $host.preferAV1) {
+                                Text("App setting").tag(Bool?.none)
+                                Text("AV1").tag(Bool?.some(true))
+                                Text("HEVC").tag(Bool?.some(false))
+                            }
                         }
                         Picker("Transport", selection: $host.preferQUIC) {
                             Text("App setting").tag(Bool?.none)
@@ -494,6 +578,7 @@ struct MachineEditor: View {
         .preferredColorScheme(.dark)
         .onChange(of: host.sshTarget) { clear() }
         .onChange(of: host.desktopEnvironment) { clear() }
+        .onChange(of: host.system) { clear() }
     }
     private func clear() { testing = UUID(); result = nil }
     private func test() {
@@ -506,17 +591,20 @@ struct MachineEditor: View {
             guard id == testing else { return }
             switch state {
             case .online(let running): result = (running ? "Connected. A session is running." : "Connected", .green)
+            case .serviceUnavailable: result = ("SSH works. Check DankRelayHost.", .orange)
             default: result = ("Can’t sign in over SSH", .orange)
             }
         }
     }
     private func submit() {
+        clear()
         var value = host
         value.sshTarget = target
         let name = host.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        value.displayName = name.isEmpty ? target : name
-        value.autoMode = !advanced
-        if target != original.sshTarget || host.desktopEnvironment != original.desktopEnvironment {
+        let usedAddress = original.displayName == original.sshTarget && name == original.displayName
+        value.displayName = name.isEmpty || usedAddress ? target : name
+        value.autoMode = tuning[host.system]
+        if target != original.sshTarget || host.linuxDesktop != original.linuxDesktop {
             value.lastConnectedAt = nil
         }
         do { try save(value); dismiss() }

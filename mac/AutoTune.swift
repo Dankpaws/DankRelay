@@ -29,6 +29,7 @@ struct LinkProbeResult: Codable {
 
 final class AutoTuneManager {
     let settings = AutoTuneSettings()
+    var applied: AutoProfile?
     var sheet: LinkProbeWindowController?
     var modeItem: NSMenuItem?
     var codecItem: NSMenuItem?
@@ -220,7 +221,7 @@ final class LinkProbeWindowController: ObservableObject {
     @Published fileprivate var result: LinkProbeResult?
     private var completion: ((Bool, LinkProbeResult?) -> Void)?
 
-    func begin(on parent: NSWindow, host: String, automatic: Bool, progress: @escaping (String) -> Void,
+    func begin(on parent: NSWindow, host: String, desktop: DesktopEnvironment, automatic: Bool, progress: @escaping (String) -> Void,
                completion: @escaping (Bool, LinkProbeResult?) -> Void) {
         self.completion = completion
         if automatic { progress(step) }
@@ -234,8 +235,7 @@ final class LinkProbeWindowController: ObservableObject {
         let probe = LinkProbe(width: Int(display?.frame.width ?? 1920),
                               height: Int(display?.frame.height ?? 1080),
                               scale: Double(display?.backingScaleFactor ?? 1))
-        let desktop = remoteScriptPath ?? ".local/share/dankrelay/\(plasma ? "plasma1" : "desktop1")/desktop.py"
-        let directory = (desktop as NSString).deletingLastPathComponent
+        let directory = ((remoteScriptPath ?? desktop.script) as NSString).deletingLastPathComponent
         let path = directory.isEmpty ? "probe_link.py" : (directory as NSString).appendingPathComponent("probe_link.py")
         let relative = path.hasPrefix("~/") ? String(path.dropFirst(2)) : path
         let quoted = relative.replacingOccurrences(of: "'", with: "'\\''")
@@ -294,7 +294,54 @@ final class LinkProbeWindowController: ObservableObject {
 }
 
 @MainActor extension Viewer {
-    func installAutoMenu(_ menu: NSMenu, _ codec: NSMenuItem, _ transport: NSMenuItem) {
+    var overrides: HostProfile? {
+        guard var host = currentHost else { return nil }
+        if !host.autoMode { return host }
+        // A link test belongs only to the selected Linux machine. Windows
+        // has no probe_link.py and uses the recommended preset.
+        guard let settings = host.isWindows ? .fallback : autoTune.applied else { return nil }
+        let args = CommandLine.arguments
+        host.preferAV1 = !host.isWindows && (args.contains("--av1") || settings.codec == "av1")
+        host.preferQUIC = !args.contains("--ssh") && (args.contains("--quic") || settings.transport == "quic")
+        host.resolutionMode = settings.resolutionMode
+        host.maxBitrateMbps = settings.maxBitrateMbps
+        return host
+    }
+
+    private func saveSettings(_ value: HostProfile) {
+        var host = value
+        if let hub, let saved = hub.hosts.first(where: { $0.id == host.id }) {
+            host.lastConnectedAt = saved.lastConnectedAt
+            host.pinned = saved.pinned
+            do { try hub.save(host) }
+            catch {
+                let message = "Settings apply to this session only. " + error.localizedDescription
+                if renderer != nil { status.stringValue = message }
+                else { hub.say(message, for: 12) }
+            }
+        }
+        sessionUI.host = host
+        updateSessionMenus?()
+    }
+
+    // While a machine is selected, change only its profile. Freeze the other
+    // effective settings when leaving automatic mode.
+    func customizeStream(_ change: (inout HostProfile) -> Void) -> Bool {
+        guard var host = currentHost else { return false }
+        if host.autoMode {
+            let current = overrides
+            if !host.isWindows { host.preferAV1 = current?.preferAV1 ?? preferAV1 }
+            host.preferQUIC = current?.preferQUIC ?? preferQUIC
+            host.resolutionMode = current?.resolutionMode ?? resolutionMode.rawValue
+            host.maxBitrateMbps = current?.maxBitrateMbps ?? maxBitrateMbps
+            host.autoMode = false
+        }
+        change(&host)
+        saveSettings(host)
+        return true
+    }
+
+    func installAutoMenu(_ menu: NSMenu, _ codec: NSMenuItem, _ transport: NSMenuItem) -> [NSMenuItem] {
         autoTune.codecItem = codec
         autoTune.transportItem = transport
         let index = menu.index(of: codec)
@@ -310,7 +357,9 @@ final class LinkProbeWindowController: ObservableObject {
                                    keyEquivalent: "t", at: index + 2)
         test.target = self
         test.keyEquivalentModifierMask = [.control, .option]
-        menu.insertItem(.separator(), at: index + 3)
+        let separator = NSMenuItem.separator()
+        menu.insertItem(separator, at: index + 3)
+        return [mode, reset, test, separator, codec]
     }
 
     func useCustomSettings() {
@@ -325,84 +374,88 @@ final class LinkProbeWindowController: ObservableObject {
         defaults.set(maxBitrateMbps, forKey: "MaxBitrateMbps")
     }
 
-    private var probeHost: String {
-        let host = activeHostTarget
-        return host.isEmpty ? defaultRemoteHost : host
-    }
-
     func cachedProfile(_ host: String) -> AutoProfile? {
         autoTune.cached(host, scale: Double((window.screen ?? NSScreen.main)?.backingScaleFactor ?? 1))
     }
 
-    @objc private func toggleAuto() {
-        if autoTune.settings.autoMode { useCustomSettings() } else { resetAuto() }
+    @objc func toggleAuto() {
+        guard currentHost?.isWindows != true else { return }
+        if currentHost?.autoMode ?? autoTune.settings.autoMode {
+            if !customizeStream({ _ in }) { useCustomSettings() }
+        } else { resetAuto() }
     }
 
-    @objc private func resetAuto() {
-        autoTune.settings.autoMode = true
-        autoTune.modeItem?.state = .on
-        if let profile = cachedProfile(probeHost) {
-            applyProfile(profile, live: true)
-        } else if active != nil {
-            runProbe(probeHost, automatic: true)
+    private func enableAutomatic() {
+        if var host = currentHost {
+            guard !host.isWindows, !host.autoMode else { return }
+            host.autoMode = true
+            autoTune.applied = nil
+            saveSettings(host)
         } else {
-            status.stringValue = "The connection will be tested the next time you connect"
+            autoTune.settings.autoMode = true
+            autoTune.modeItem?.state = .on
         }
     }
 
-    @objc private func testLink() {
-        guard !probeHost.isEmpty else {
-            status.stringValue = "Add a machine to test"
+    @objc func resetAuto() {
+        guard currentHost?.isWindows != true else { return }
+        enableAutomatic()
+        if let host = currentHost, let profile = cachedProfile(host.sshTarget) {
+            applyProfile(profile, live: true)
+        } else if let host = currentHost, active != nil {
+            runProbe(host, automatic: true)
+        } else {
+            status.stringValue = currentHost == nil ? "New Linux machines will use automatic tuning"
+                : "The connection will be tested the next time you connect"
+        }
+    }
+
+    @objc func testLink() {
+        guard let host = currentHost else {
+            status.stringValue = "Open a desktop to test its connection"
             return
         }
-        runProbe(probeHost, automatic: false)
+        runProbe(host, automatic: false)
     }
 
-    func runProbe(_ host: String, automatic: Bool) {
+    func runProbe(_ profile: HostProfile, automatic: Bool, sshOnly: Bool = false) {
+        guard let desktop = profile.linuxDesktop else { return }
+        let host = profile.sshTarget
         let connecting = automatic && active == nil
         guard autoTune.sheet == nil, automatic || front.attachedSheet == nil else {
-            if connecting { connect(afterProbe: true) }
+            if connecting { connect(afterProbe: true, sshOnly: sshOnly) }
             return
         }
         if automatic && !connecting { status.stringValue = "Testing the connection…" }
         let test = LinkProbeWindowController()
         autoTune.sheet = test
-        test.begin(on: automatic ? window : front, host: host, automatic: automatic, progress: { [weak self] step in
+        test.begin(on: automatic ? window : front, host: host, desktop: desktop, automatic: automatic, progress: { [weak self] step in
             if connecting { self?.cover(.tuning(step)) }
         }) { [weak self] accepted, result in
             guard let self else { return }
             self.autoTune.sheet = nil
-            guard accepted else { return }
+            guard accepted, self.currentHost?.id == profile.id else { return }
             if let result { self.autoTune.save(result, host: host) }
-            self.autoTune.settings.autoMode = true
-            self.autoTune.modeItem?.state = .on
-            if connecting { self.connect(afterProbe: true) }
+            self.enableAutomatic()
+            if connecting { self.connect(afterProbe: true, sshOnly: sshOnly) }
             else { self.applyProfile(result?.profile ?? .fallback, live: true) }
         }
     }
 
     func applyProfile(_ profile: AutoProfile, live: Bool = false) {
-        let args = CommandLine.arguments
-        preferAV1 = args.contains("--av1") || profile.codec == "av1"
-        preferQUIC = !args.contains("--ssh") && (args.contains("--quic") || profile.transport == "quic")
-        maxBitrateMbps = profile.maxBitrateMbps
-        resolutionMode = ResolutionMode(rawValue: profile.resolutionMode) ?? .fhd
-        autoTune.codecItem?.state = preferAV1 ? .on : .off
-        autoTune.transportItem?.state = preferQUIC ? .on : .off
-        for item in bitrateItems { item.state = item.tag == maxBitrateMbps ? .on : .off }
-        for item in resolutionItems {
-            item.state = (item.representedObject as? String) == resolutionMode.rawValue ? .on : .off
-        }
-        guard live, active != nil else { return }
+        guard let host = currentHost, !host.isWindows, host.autoMode else { return }
+        autoTune.applied = profile
+        updateSessionMenus?()
+        guard live, active != nil, let settings = overrides else { return }
         // Transport is negotiated once at startup. Disconnect preserves the Linux desktop.
-        guard let renderer, (renderer.canvas.transport == "QUIC") == preferQUIC else {
+        guard let renderer, (renderer.canvas.transport == "QUIC") == settings.preferQUIC else {
             toggle()
             connect(afterProbe: true)
             return
         }
-        screen.sendCodec(preferAV1)
-        screen.sendBitrate(maxBitrateMbps * 1_000_000)
-        let (width, height) = targetResolution()
+        screen.sendCodec(settings.preferAV1 ?? preferAV1)
+        screen.sendBitrate(min(100, max(1, profile.maxBitrateMbps)) * 1_000_000)
+        let (width, height) = targetResolution(settings.resolutionMode)
         screen.sendGeometry(width, height)
     }
 }

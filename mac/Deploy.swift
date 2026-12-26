@@ -48,6 +48,9 @@ private struct HostProbe: Decodable {
         reset()
     }
     private func reset() {
+        saved = nil
+        showLog = false
+        log = ""
         rows = Self.labels.enumerated().map { Row(id: $0.offset, title: $0.element) }
         step = .check
         message = "Uses your existing SSH key"
@@ -141,38 +144,25 @@ private struct HostProbe: Decodable {
                 failure("Something is missing on Linux. Fix it, then check again.")
             }
         } else if success {
-            UserDefaults.standard.set(target, forKey: "RemoteHost")
-            UserDefaults.standard.set(desktop.rawValue, forKey: "RemoteDesktop")
-            saved = viewer.hub?.upsertDeployedHost(address: target, environment: desktop)
-            mark(4, true)
             step = .done
-            message = "Installed and saved"
+            do {
+                guard let hub = viewer.hub else { throw Failure("The machine list is unavailable.") }
+                saved = try hub.upsertDeployedHost(address: target, environment: desktop)
+                message = "Installed and saved"
+            } catch {
+                saved = HostProfile(displayName: target, sshTarget: target, desktopEnvironment: desktop)
+                append("\n" + error.localizedDescription + "\n")
+                failure("Installed, but this Mac couldn’t save the machine.")
+            }
         } else {
             failure("The installation failed. The log has the details.")
         }
     }
 
     func connect() {
-        if (desktop == .plasma) == plasma {
-            close()
-            if let saved { viewer.open(saved) }
-            return
-        }
-        guard !viewer.window.isVisible else {
-            message = "Close the open desktop first"
-            return
-        }
-        // Desktop-specific menus, input and audio are initialized at launch.
-        let client = Process()
-        client.executableURL = Bundle.main.executableURL
-        client.arguments = ["--desktop", desktop.rawValue, "--host", target, "--connect-now"]
-        do {
-            try client.run()
-            close()
-            NSApp.terminate(nil)
-        } catch {
-            failure(error.localizedDescription)
-        }
+        guard let saved else { return }
+        close()
+        viewer.open(saved)
     }
 }
 

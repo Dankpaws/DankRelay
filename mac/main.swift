@@ -1,13 +1,9 @@
 import AppKit
 import MetalKit
+import os
 
-#if PLASMA
-let defaultDesktop = "plasma"
-#else
-let defaultDesktop = "icewm"
-#endif
-
-let plasma = (argValue("--desktop") ?? UserDefaults.standard.string(forKey: "RemoteDesktop") ?? defaultDesktop) == "plasma"
+// Per-machine settings take precedence over this initial Linux desktop.
+let plasma = (argValue("--desktop") ?? UserDefaults.standard.string(forKey: "RemoteDesktop") ?? "plasma") == "plasma"
 let panelCheck = plasma && CommandLine.arguments.contains("--panel-check")
 let latencyTest = plasma && CommandLine.arguments.contains("--latency-test")
 // Presentation options for the timing test; see README.
@@ -27,7 +23,8 @@ let remoteScriptPath = argValue("--remote-path") ??
 func session(_ verify: Bool, host: String = defaultRemoteHost, av1: Bool = false, quic: Bool = false,
              width w: Int = defaultWidth, height h: Int = defaultHeight,
              desktop: DesktopEnvironment? = nil) -> Process {
-    let isPlasma = desktop.map { $0 == .plasma } ?? plasma
+    let bridge = desktop ?? (plasma ? .plasma : .icewm)
+    let isPlasma = bridge == .plasma
     let useAudio = isPlasma && !panelCheck && !latencyTest
     let useHistory = useAudio && !CommandLine.arguments.contains("--window-test")
     let task = Process()
@@ -36,7 +33,7 @@ func session(_ verify: Bool, host: String = defaultRemoteHost, av1: Bool = false
                "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5",
                "-o", "ServerAliveCountMax=2", "-o","IPQoS=lowdelay", "--", host]
     let script = verify ? ".local/share/dankrelay/preview1/stream.py" :
-        (remoteScriptPath ?? ".local/share/dankrelay/\(isPlasma ? "plasma1" : "desktop1")/desktop.py")
+        (remoteScriptPath ?? bridge.script)
     task.arguments = ssh + ["python3", script]
     task.arguments! += verify ? ["--verify"] : (isPlasma ? ["--hybrid","--plasma"] : ["--hybrid"])
     if !verify { task.arguments! += ["--width", "\(w)", "--height", "\(h)"] }
@@ -62,13 +59,20 @@ func session(_ verify: Bool, host: String = defaultRemoteHost, av1: Bool = false
     return task
 }
 
-private func readLine(_ handle: FileHandle) throws -> String {
+private func readBootstrap(_ handle: FileHandle, sshPrefix: inout [UInt8]) throws -> String {
+    let marker = Array("quic".utf8)
     var bytes = [UInt8]()
     var b: UInt8 = 0
     while bytes.count < 256 {
         let n = Darwin.read(handle.fileDescriptor, &b, 1)
         if n < 0 && errno == EINTR { continue }
         guard n == 1 else { throw Failure("Stream interrupted") }
+        // Older bridges can start SSH data immediately. Hand even a long
+        // clipboard record to the regular buffered decoder from the first byte.
+        if bytes.count < marker.count && b != marker[bytes.count] {
+            sshPrefix = bytes + [b]
+            return ""
+        }
         if b == 10 { return String(decoding: bytes, as: UTF8.self) }
         bytes.append(b)
     }
@@ -88,8 +92,9 @@ func run(_ task: Process, _ canvas: Canvas, tryQuic: Bool = false, log: StderrRi
         task.waitUntilExit()
         log.recordExit(task)
     }
+    var sshPrefix = [UInt8]()
     if tryQuic {
-        let boot = try readLine(pipe)
+        let boot = try readBootstrap(pipe, sshPrefix: &sshPrefix)
         let parts = boot.split(separator: " ")
         if parts.count == 5, parts[0] == "quic", let port = UInt16(parts[2]),
            let q = QuicSession.connect(host: String(parts[1]), port: port,
@@ -125,7 +130,7 @@ func run(_ task: Process, _ canvas: Canvas, tryQuic: Bool = false, log: StderrRi
     }
     canvas.transport = "SSH"
     onTransport?(nil)
-    try canvas.consume(pipe, present: present)
+    try canvas.consume(pipe, prefix: sshPrefix, present: present)
     task.waitUntilExit()
     if task.terminationStatus != 0 { throw Failure("SSH session failed") }
 }
@@ -268,7 +273,7 @@ func verifyMotion() throws {
     var count = 0
     try run(task, canvas) {
         try renderer.draw(target)
-        if let t=canvas.videoTime { canvas.audio?.displayed(t,at:CACurrentMediaTime()) }
+        if let t=canvas.videoTime { canvas.audio?.presentation.displayed(t,at:CACurrentMediaTime()) }
         if canvas.frames != count {
             count = canvas.frames
             if (30...330).contains(count) { times.append(ProcessInfo.processInfo.systemUptime) }
@@ -361,7 +366,7 @@ final class LatencyProbe {
 
 // Snapshot mutable canvas state before the decoder advances or replaces the texture.
 // Blits and draws still use the same Metal command queue.
-struct FrameUpdate {
+struct FrameUpdate: Sendable {
     let width:Int, height:Int
     let videoTime:Double?, receivedAt:Double
     let videoCodec:String, audioCodec:String?, transport:String
@@ -384,88 +389,89 @@ struct FrameUpdate {
 // One pending slot and at most two unpresented drawables in CoreAnimation's FIFO:
 // 1 misses WindowServer's composition deadline (30 Hz), while 3 lets bursts pile
 // up to 55-60 ms of swapchain latency.
-final class FramePresenter {
-    private let lock=NSLock()
-    private var pending:FrameUpdate?
-    private var scheduled=false
-    private var inFlight=[UInt64:Double]()
-    private var nextToken:UInt64=0
-    private var cancelled=false
-    private let maxInFlight=2
-    private let draw:(FrameUpdate)->Void
-
-    init(draw:@escaping (FrameUpdate)->Void) { self.draw=draw }
-
-    private func pruneStaleLocked(_ now:Double) {
-        if !inFlight.isEmpty {
-            inFlight=inFlight.filter { now - $0.value <= 0.1 }
-        }
+final class FramePresenter: Sendable {
+    private struct State: Sendable {
+        var pending: FrameUpdate?
+        var scheduled = false
+        var inFlight = [UInt64: Double]()
+        var nextToken: UInt64 = 0
+        var cancelled = false
     }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let maxInFlight = 2
+    private let draw: @MainActor @Sendable (FrameUpdate) -> Void
 
-    private func scheduleLocked() {
-        guard !cancelled, !scheduled, inFlight.count < maxInFlight, pending != nil else { return }
-        scheduled=true
+    init(draw: @escaping @MainActor @Sendable (FrameUpdate) -> Void) { self.draw = draw }
+
+    private func scheduleLocked(_ s: inout State) {
+        guard !s.cancelled, !s.scheduled, s.inFlight.count < maxInFlight, s.pending != nil else { return }
+        s.scheduled = true
         DispatchQueue.main.async { [weak self] in self?.drain() }
     }
 
-    func submit(_ frame:FrameUpdate) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !cancelled else { throw Failure("Disconnected") }
-        var latest=frame
-        if let previous=pending {
-            latest.bytes+=previous.bytes
-            latest.video+=previous.video
-            latest.patches+=previous.patches
+    func submit(_ frame: FrameUpdate) throws {
+        try state.withLock { s in
+            guard !s.cancelled else { throw Failure("Disconnected") }
+            var latest = frame
+            if let previous = s.pending {
+                latest.bytes += previous.bytes
+                latest.video += previous.video
+                latest.patches += previous.patches
+            }
+            s.pending = latest
+            if !s.inFlight.isEmpty {
+                let now = CACurrentMediaTime()
+                s.inFlight = s.inFlight.filter { now - $0.value <= 0.1 }
+            }
+            scheduleLocked(&s)
         }
-        pending=latest
-        pruneStaleLocked(CACurrentMediaTime())
-        scheduleLocked()
     }
 
-    private func drain() {
-        lock.lock()
-        if cancelled || pending == nil {
-            scheduled=false
-            lock.unlock()
-            return
+    @MainActor private func drain() {
+        let frame = state.withLock { s -> FrameUpdate? in
+            guard !s.cancelled, let pending = s.pending else {
+                s.scheduled = false
+                return nil
+            }
+            s.pending = nil
+            return pending
         }
-        let frame=pending!
-        pending=nil
-        lock.unlock()
+        guard let frame else { return }
+        // Drawing can call trackPresented, so it must run outside the lock.
         draw(frame)
-        lock.lock()
-        scheduled=false
-        scheduleLocked()
-        lock.unlock()
+        state.withLock { s in
+            s.scheduled = false
+            scheduleLocked(&s)
+        }
     }
 
-    func trackPresented(_ drawable:CAMetalDrawable) {
-        lock.lock()
-        if cancelled { lock.unlock(); return }
-        nextToken &+= 1
-        if nextToken == 0 { nextToken = 1 }
-        let token=nextToken
-        inFlight[token]=CACurrentMediaTime()
-        lock.unlock()
+    func trackPresented(_ drawable: CAMetalDrawable) {
+        let token = state.withLock { s -> UInt64? in
+            guard !s.cancelled else { return nil }
+            s.nextToken &+= 1
+            if s.nextToken == 0 { s.nextToken = 1 }
+            s.inFlight[s.nextToken] = CACurrentMediaTime()
+            return s.nextToken
+        }
+        guard let token else { return }
         drawable.addPresentedHandler { [weak self] _ in
             self?.didPresent(token)
         }
     }
 
-    private func didPresent(_ token:UInt64) {
-        lock.lock()
-        inFlight.removeValue(forKey: token)
-        scheduleLocked()
-        lock.unlock()
+    private func didPresent(_ token: UInt64) {
+        state.withLock { s in
+            s.inFlight.removeValue(forKey: token)
+            scheduleLocked(&s)
+        }
     }
 
     func cancel() {
-        lock.lock()
-        cancelled=true
-        pending=nil
-        inFlight.removeAll()
-        lock.unlock()
+        state.withLock { s in
+            s.cancelled = true
+            s.pending = nil
+            s.inFlight.removeAll()
+        }
     }
 }
 
@@ -603,7 +609,7 @@ private extension PerformanceHUD {
     var sessionLog = StderrRingBuffer()
     var sessionMessage = ""
     var lastIssue: ConnectionDiagnostic?
-    lazy var diagnostics = DiagnosticsWindowController(viewer: self)
+    var diagnostics: DiagnosticsWindowController?
     let hud=PerformanceHUD(labelWithString:"")
     var showHUD=CommandLine.arguments.contains("--hud")
     private var presenter:FramePresenter?
@@ -634,7 +640,7 @@ private extension PerformanceHUD {
     var toastEnd: DispatchWorkItem?
     var muteItem: NSMenuItem?
     var overlayItem: NSMenuItem?
-    var currentHost: HostProfile?
+    var updateSessionMenus: (() -> Void)?
     // The last picture of a dropped connection, shown dimmed while reconnecting.
     var frozen: Renderer?
     var quitting = false
@@ -648,9 +654,6 @@ private extension PerformanceHUD {
     var retry: DispatchWorkItem?
     var failures = 0, connectedAt = 0.0
     var fullScreen = false
-    var activeHostTarget: String {
-        (currentHost?.sshTarget ?? defaultRemoteHost).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
     // With nothing over the opaque Metal layer, macOS can scan it out directly
     // in full screen instead of compositing it first. Sync off only helps, and
     // is only used, when the layer owns the screen.
@@ -666,6 +669,12 @@ private extension PerformanceHUD {
         (CommandLine.arguments.contains("--quic") ||
          (UserDefaults.standard.object(forKey:"PreferQUIC") as? Bool ?? true))
     @objc func toggleAV1(_ item:NSMenuItem) {
+        guard currentHost?.isWindows != true else { return }
+        let useAV1 = !(overrides?.preferAV1 ?? preferAV1)
+        if customizeStream({ $0.preferAV1 = useAV1 }) {
+            screen.sendCodec(useAV1)
+            return
+        }
         useCustomSettings()
         preferAV1.toggle()
         UserDefaults.standard.set(preferAV1,forKey:"PreferAV1")
@@ -673,6 +682,7 @@ private extension PerformanceHUD {
         screen.sendCodec(preferAV1)
     }
     @objc func toggleQUIC(_ item:NSMenuItem) {
+        if customizeStream({ $0.preferQUIC = !($0.preferQUIC ?? preferQUIC) }) { return }
         useCustomSettings()
         preferQUIC.toggle()
         UserDefaults.standard.set(preferQUIC,forKey:"PreferQUIC")
@@ -708,6 +718,10 @@ private extension PerformanceHUD {
     @objc func selectBitrate(_ item: NSMenuItem) {
         let mbps = item.tag
         guard [15, 30, 60, 100].contains(mbps) else { return }
+        if customizeStream({ $0.maxBitrateMbps = mbps }) {
+            screen.sendBitrate(mbps * 1_000_000)
+            return
+        }
         useCustomSettings()
         maxBitrateMbps = mbps
         UserDefaults.standard.set(mbps, forKey: "MaxBitrateMbps")
@@ -716,6 +730,11 @@ private extension PerformanceHUD {
     }
     @objc func selectResolution(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, let mode = ResolutionMode(rawValue: raw) else { return }
+        if customizeStream({ $0.resolutionMode = raw }) {
+            let (w, h) = targetResolution(raw)
+            screen.sendGeometry(w, h)
+            return
+        }
         useCustomSettings()
         resolutionMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: "ResolutionMode")
@@ -735,8 +754,8 @@ private extension PerformanceHUD {
         installMenus()
         window = NSWindow(contentRect: NSRect(x:0,y:0,width:1100,height:516),
             styleMask:[.titled,.resizable,.closable,.miniaturizable], backing:.buffered, defer:false)
-        window.title = plasma ? "DankRelay Plasma" : "DankRelay"
-        if panelCheck { window.title = "DankRelay Plasma · Panel check" }
+        window.title = "DankRelay"
+        if panelCheck { window.title = "DankRelay · Panel check" }
         window.delegate = self
         window.acceptsMouseMovedEvents = true
         screen.captureChanged = { [weak self] captured in
@@ -756,7 +775,10 @@ private extension PerformanceHUD {
             layer.maximumDrawableCount = 3
             if noSync { layer.displaySyncEnabled = false }
         }
-        gamepad.onLine = { [weak self] line in self?.screen.sendGamepad(line) }
+        gamepad.onLine = { [weak self] line in
+            guard let self, self.currentHost?.isWindows != true else { return }
+            self.screen.sendGamepad(line)
+        }
         gamepad.start()
         let root = window.contentView!
         hud.isHidden=true
@@ -789,7 +811,7 @@ private extension PerformanceHUD {
         }
         window.center()
         if interactive {
-            UpdateManager.shared.host = { [weak self] in self?.activeHostTarget ?? "" }
+            UpdateManager.shared.host = { [weak self] in self?.currentHost }
             UpdateManager.shared.startSchedule()
         }
         if CommandLine.arguments.contains("--hud-test") {
@@ -889,9 +911,9 @@ private extension PerformanceHUD {
             if !panelCheck && !latencyTest && !testing {
                 presenter?.trackPresented(drawable)
             }
-            if let sound=renderer.canvas.audio,let stamp=renderer.frame?.videoTime {
-                drawable.addPresentedHandler { [weak sound] frame in
-                    sound?.displayed(stamp,at:frame.presentedTime)
+            if let timing=renderer.canvas.audio?.presentation,let stamp=renderer.frame?.videoTime {
+                drawable.addPresentedHandler { frame in
+                    timing.displayed(stamp,at:frame.presentedTime)
                 }
             }
             if let latency {
@@ -918,21 +940,6 @@ private extension PerformanceHUD {
         screen.naturalScroll.toggle()
         UserDefaults.standard.set(screen.naturalScroll, forKey: "NaturalScroll")
         sender.state = screen.naturalScroll ? .on : .off
-    }
-    @objc func showShortcuts() {
-        let alert = NSAlert()
-        alert.messageText = "Keyboard Shortcuts"
-        alert.informativeText = """
-        ⌘0   Show machines
-        ⌃⌥F   Full screen
-        ⌃⌥G   Capture or release the mouse
-        ⌃⌥H   Performance overlay
-        ⌃⌥R   Refresh the picture
-        ⌃⌥D   Diagnostics
-
-        ⌘C and ⌘V share the clipboard with Linux. Game controllers paired with this Mac are passed through automatically.
-        """
-        alert.runModal()
     }
     @objc func refreshDesktop() { screen.refresh() }
     @objc func endSession() {
@@ -962,6 +969,7 @@ private extension PerformanceHUD {
         retry?.cancel()
         retry=nil
         autoTune.sheet?.dismissProbe()
+        autoTune.sheet = nil
         failures=0
         gamepad.reset()
         screen.attach(nil)
@@ -987,11 +995,12 @@ private extension PerformanceHUD {
             status.quietly("Enter a valid SSH host")
             return
         }
-        if (currentHost?.autoMode ?? true) && autoTune.settings.autoMode && !testing && !latencyTest && !panelCheck {
+        if let host = currentHost, !host.isWindows, host.autoMode,
+           !testing && !latencyTest && !panelCheck {
             if let profile = cachedProfile(remoteHost) {
                 applyProfile(profile)
             } else if !afterProbe && failures == 0 {
-                runProbe(remoteHost, automatic: true)
+                runProbe(host, automatic: true, sshOnly: sshOnly)
                 return
             } else {
                 applyProfile(.fallback)
@@ -1003,14 +1012,15 @@ private extension PerformanceHUD {
             screen.canvasSize = CGSize(width: targetW, height: targetH)
             fitWindow()
         }
-        let useAV1 = overrides?.preferAV1 ?? preferAV1
+        let host = currentHost
+        let useAV1 = host?.isWindows != true && (overrides?.preferAV1 ?? preferAV1)
         let useQuic = !sshOnly && (overrides?.preferQUIC ?? preferQUIC) && !panelCheck && !latencyTest &&
             !CommandLine.arguments.contains("--ssh")
+        sessionUI.triedQUIC = useQuic
         let maxBitrateMbps = min(100, max(1, overrides?.maxBitrateMbps ?? self.maxBitrateMbps))
-        let desktop = currentHost?.desktopEnvironment
+        let desktop = host?.bridge
         let isPlasma = desktop.map { $0 == .plasma } ?? plasma
         let useAudio = isPlasma && !panelCheck && !latencyTest
-        let useHistory = useAudio && !testing
         let task = session(false, host: remoteHost, av1: useAV1, quic: useQuic,
                            width: targetW, height: targetH, desktop: desktop)
         let log = StderrRingBuffer()
@@ -1115,7 +1125,7 @@ private extension PerformanceHUD {
             frames.cancel()
             let message = result, lost = dropped
             let issue = ConnectionDiagnostic.classify(log.snapshot(afterExit: true) + "\n" + message,
-                                                      exitCode: log.exitCode, host: remoteHost)
+                                                      exitCode: log.exitCode, host: remoteHost, profile: host)
             DispatchQueue.main.async {
                 guard self.active === task else { return }
                 self.screen.attach(nil)
@@ -1158,6 +1168,9 @@ private extension PerformanceHUD {
 }
 
 signal(SIGPIPE,SIG_IGN)
+#if CONNECTION_UI_TESTS
+try MainActor.assumeIsolated { try testConnectionUI() }
+#else
 if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--swap-update" {
     UpdateManager.swapBundle(at: CommandLine.arguments[2])
 } else if CommandLine.arguments.contains("--tile-test") {
@@ -1179,3 +1192,4 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--swap-updat
         app.run()
     }
 }
+#endif

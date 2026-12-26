@@ -11,19 +11,19 @@ import sys
 
 PACKAGES = {
     "fedora": (
-        "sudo dnf install gcc make pkgconf-pkg-config wlroots-devel wayland-devel "
+        "sudo dnf install gcc make pkgconf-pkg-config wlroots-devel wayland-devel zlib-ng-compat-devel "
         "pixman-devel libdrm-devel libxkbcommon-devel mesa-libEGL-devel mesa-libGL-devel "
         "mesa-libgbm-devel libseat libliftoff xcb-util-errors xorg-x11-server-Xwayland "
         "dbus-daemon python3 nv-codec-headers",
         "kwin plasma-workspace pipewire pipewire-pulseaudio wireplumber pulseaudio-utils wl-clipboard",
         "icewm alacritty imlib2", "python3-pip"),
     "arch": (
-        "sudo pacman -S --needed base-devel wlroots0.20 wayland pixman libdrm libxkbcommon "
+        "sudo pacman -S --needed base-devel wlroots0.20 wayland pixman libdrm libxkbcommon zlib "
         "mesa seatd libliftoff xcb-util-errors xorg-xwayland dbus python cuda ffnvcodec-headers",
         "kwin plasma-workspace pipewire pipewire-pulse wireplumber libpulse wl-clipboard",
         "icewm alacritty imlib2", "python-pip"),
     "debian": (
-        "sudo apt install build-essential pkg-config libwlroots-0.20-dev libwayland-dev "
+        "sudo apt install build-essential pkg-config libwlroots-0.20-dev libwayland-dev zlib1g-dev "
         "libpixman-1-dev libdrm-dev libxkbcommon-dev libegl-dev libgl-dev libgbm-dev "
         "libseat1 libliftoff0 libxcb-errors0 xwayland dbus-daemon dbus-user-session "
         "python3 libffmpeg-nvenc-dev nvidia-cuda-toolkit",
@@ -106,7 +106,7 @@ def probe(args):
     missing += missing_libs(prefix, "libwlroots-0.20.so libseat.so.1 libliftoff.so.0 libxcb-errors.so.0")
     for header in ("wlroots-0.20/wlr/types/wlr_compositor.h", "pixman-1/pixman.h",
                    "libdrm/drm.h", "wayland-server-core.h", "xkbcommon/xkbcommon.h",
-                   "EGL/egl.h", "GL/gl.h", "gbm.h", "ffnvcodec/nvEncodeAPI.h"):
+                   "EGL/egl.h", "GL/gl.h", "gbm.h", "ffnvcodec/nvEncodeAPI.h", "zlib.h"):
         if not any((root / "include" / header).is_file() for root in (prefix, Path("/usr"))):
             missing.append(header)
     if not any((root / "include/cuda.h").is_file() for root in (cuda, Path("/usr"))):

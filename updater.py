@@ -1,6 +1,7 @@
 """DankRelay host updates. Run python3 updater.py --help for commands."""
 import argparse
 import ctypes
+import datetime
 import fcntl
 import hashlib
 import json
@@ -22,6 +23,12 @@ PRESERVE = ("quic_lib", "plasma-profile")
 
 
 def parse_version(value):
+    # Calendar releases keep both leading zeroes. Older builds still use SemVer.
+    calendar = re.fullmatch(r"v?([1-9][0-9]{3})\.([0-9]{2})\.([0-9]{2})", value)
+    if calendar:
+        year, month, day = map(int, calendar.groups())
+        datetime.date(year, month, day)
+        return (year, month, day, True, ())
     match = re.fullmatch(
         r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
         r"(?:-([\w-]+(?:\.[\w-]+)*))?(?:\+[\w-]+(?:\.[\w-]+)*)?",

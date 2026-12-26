@@ -80,22 +80,27 @@ final class RemoteScreen: MTKView {
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
     private let writer = InputWriter()
-    var swap = plasma
+    var desktopKeys = plasma { didSet { remoteCopy = nil } }
+    private var swapPreference = true
+    var swap: Bool {
+        get { desktopKeys && swapPreference }
+        set { swapPreference = newValue }
+    }
     var naturalScroll = UserDefaults.standard.object(forKey: "NaturalScroll") as? Bool ?? true
     var notice: ((String)->Void)?
-    private var linuxCopy: Int?
+    private var remoteCopy: Int?
     private var board = NSPasteboard.general
     func receiveClipboard(_ text: String) {
         board.clearContents()
         board.setString(text, forType: .string)
-        linuxCopy = board.changeCount
+        remoteCopy = board.changeCount
     }
     private var monitor: Any?
     func installShortcuts() {
-        guard plasma, monitor == nil else { return }
+        guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching:[.keyDown,.keyUp,.flagsChanged]) {
             [weak self] e in
-            guard let self, self.sink != nil, self.window?.isKeyWindow == true,
+            guard let self, self.desktopKeys, self.sink != nil, self.window?.isKeyWindow == true,
                   self.window?.firstResponder === self else { return e }
             if e.type == .flagsChanged { self.flagsChanged(with:e); return nil }
             if e.type == .keyUp {
@@ -152,6 +157,7 @@ final class RemoteScreen: MTKView {
     }
     func attachWriter(_ write: ((Data) -> Void)?) {
         reset()
+        if write == nil { remoteCopy = nil }
         sink = write
     }
     // Safe off the main thread: the serial writer keeps lines whole.
@@ -287,12 +293,12 @@ final class RemoteScreen: MTKView {
             return
         }
         guard let code=evdev[e.keyCode] else { return }
-        if plasma && e.modifierFlags.contains(swap ? .command : .control)
+        if desktopKeys && e.modifierFlags.contains(swap ? .command : .control)
             && !e.modifierFlags.contains(.option) && [7,8,9].contains(e.keyCode) {
             // Never send a paste as a bare V if focus changed with a modifier down.
             guard held.contains(where:{ [29,97].contains(modifier($0) ?? 0) }) else { return }
-            if code==46 || code==45 { linuxCopy=board.changeCount }
-            if code==47 && linuxCopy != board.changeCount {
+            if code==46 || code==45 { remoteCopy=board.changeCount }
+            if code==47 && remoteCopy != board.changeCount {
                 guard let text=board.string(forType:.string), !text.isEmpty,
                       text.utf8.count<=262144, !text.utf8.contains(0) else {
                     notice?("Paste requires Mac text up to 256 KiB")
@@ -337,7 +343,7 @@ final class RemoteScreen: MTKView {
         let expected="K29 1\nC"+Data(text.utf8).base64EncodedString()+"\nK46 1\nK46 0\nK47 1\nK47 0\nK29 0\nK125 1\nK125 0\n"
         guard output.fileHandleForReading.readDataToEndOfFile()==Data(expected.utf8)
         else { throw Failure("Unexpected shortcut output") }
-        print("Verified Command, Control, Mac paste and Linux copy/paste")
+        print("Verified Command, Control, Mac paste and remote copy/paste")
     }
     func exercise(_ phase:String) throws {
         if phase=="ready" {

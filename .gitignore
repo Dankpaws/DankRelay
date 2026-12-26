@@ -8,6 +8,9 @@
 /dma-server
 /mac/DankRelay.app/
 /mac/DankRelay Plasma.app/
+/dist/
+/windows/*.exe
+/windows/*.d
 quic_lib/
 __pycache__/
 *.pyc
